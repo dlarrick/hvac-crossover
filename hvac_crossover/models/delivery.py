@@ -6,6 +6,21 @@ from typing import Any
 
 from .enums import EmitterType
 
+# Fitted power-law constants for standard 3/4" residential fin-tube baseboard
+# (Slant/Fin Fine/Line 30 I=B=R ratings, 110-180°F AWT at 65°F entering air):
+# q_per_ft = FIN_TUBE_BASEBOARD_COEFF * (AWT - T_room) ** FIN_TUBE_BASEBOARD_EXP
+FIN_TUBE_BASEBOARD_COEFF: float = 0.4371
+FIN_TUBE_BASEBOARD_EXP: float = 1.518
+HYDRONIC_RATING_REF_DELTA_T_F: float = 115.0  # 180°F water - 65°F entering air
+
+HYDRONIC_EMITTER_EXPONENTS: dict[EmitterType, float] = {
+    EmitterType.FIN_TUBE_BASEBOARD: FIN_TUBE_BASEBOARD_EXP,
+    EmitterType.CAST_IRON_RADIATOR: 1.3,
+    EmitterType.IN_FLOOR_RADIANT: 1.1,
+    EmitterType.KICKSPACE: 1.0,
+    EmitterType.HYDRO_AIR: 1.0,
+}
+
 HYDRONIC_EMITTER_CHARACTERISTICS: dict[EmitterType, dict[str, Any]] = {
     EmitterType.FIN_TUBE_BASEBOARD: {
         "design_water_temp_f": 160.0,
@@ -77,6 +92,77 @@ class MiniSplitHead(DeliveryUnit):
         return base_cop * derate_factor
 
 
+@dataclass(frozen=True)
+class HydronicElement:
+    """
+    A passive hydronic heat-emitting sub-element within a controlled zone loop
+    (e.g., a run of fin-tube baseboard or a kickspace fan-coil sharing one zone thermostat).
+    """
+
+    emitter_type: EmitterType = EmitterType.FIN_TUBE_BASEBOARD
+    length_ft: float | None = None
+    rated_btu_at_180f: float | None = None
+    fan_speed_factor: float = 1.0
+    aquastat_cutin_f: float | None = None
+    exponent: float | None = None
+
+    def output_btu_per_hr(self, avg_water_temp_f: float, room_temp_f: float = 68.0) -> float:
+        """
+        Calculates steady-state heat emission (BTU/hr) at a given average water temperature
+        and entering room air temperature.
+        """
+        if self.aquastat_cutin_f is not None and avg_water_temp_f < self.aquastat_cutin_f:
+            return 0.0
+        dt_wa = max(0.0, avg_water_temp_f - room_temp_f)
+        if dt_wa <= 0.0:
+            return 0.0
+
+        exp = (
+            self.exponent
+            if self.exponent is not None
+            else HYDRONIC_EMITTER_EXPONENTS.get(self.emitter_type, FIN_TUBE_BASEBOARD_EXP)
+        )
+        if self.emitter_type == EmitterType.FIN_TUBE_BASEBOARD and self.length_ft is not None:
+            return max(0.0, self.length_ft) * FIN_TUBE_BASEBOARD_COEFF * (dt_wa**exp)
+        if self.rated_btu_at_180f is not None:
+            scaled = max(0.0, self.rated_btu_at_180f) * ((dt_wa / HYDRONIC_RATING_REF_DELTA_T_F) ** exp)
+            return scaled * max(0.0, self.fan_speed_factor)
+        return 0.0
+
+
+def solve_elements_output_and_delta_t(
+    elements: tuple["HydronicElement", ...] | list["HydronicElement"],
+    supply_temp_f: float,
+    room_temp_f: float = 68.0,
+    flow_gpm: float = 3.5,
+) -> tuple[float, float]:
+    """
+    Self-consistently solves coupled water-to-air heat transfer and mass-flow energy
+    balance for a collection of passive hydronic elements sharing one zone loop.
+    Returns (total_output_btu_per_hr, zone_delta_t_f).
+    """
+    gpm = max(0.1, float(flow_gpm))
+    if not elements or supply_temp_f <= room_temp_f:
+        return 0.0, 0.0
+
+    max_dt = max(0.0, supply_temp_f - room_temp_f)
+    dt = min(10.0, max_dt)
+    q_total = 0.0
+    for _ in range(30):
+        awt = supply_temp_f - (dt / 2.0)
+        q_total = sum(el.output_btu_per_hr(awt, room_temp_f) for el in elements)
+        dt_new = min(max_dt, q_total / (500.0 * gpm))
+        if abs(dt_new - dt) < 0.01:
+            dt = dt_new
+            break
+        dt = 0.5 * dt + 0.5 * dt_new
+
+    awt = supply_temp_f - (dt / 2.0)
+    q_total = sum(el.output_btu_per_hr(awt, room_temp_f) for el in elements)
+    dt = min(max_dt, q_total / (500.0 * gpm))
+    return q_total, dt
+
+
 @dataclass(kw_only=True)
 class HydronicEmitter(DeliveryUnit):
     """
@@ -89,8 +175,11 @@ class HydronicEmitter(DeliveryUnit):
     design_water_temp_f: float = 160.0
     design_delta_t_f: float = 20.0
     design_gpm: float = 3.5
+    elements: tuple[HydronicElement, ...] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.elements, list):
+            self.elements = tuple(self.elements)
         if self.emitter_type in HYDRONIC_EMITTER_CHARACTERISTICS:
             specs = HYDRONIC_EMITTER_CHARACTERISTICS[self.emitter_type]
             if self.design_water_temp_f == 160.0 and self.emitter_type != EmitterType.FIN_TUBE_BASEBOARD:
@@ -99,6 +188,32 @@ class HydronicEmitter(DeliveryUnit):
                 self.design_delta_t_f = specs["design_delta_t_f"]
             if self.design_gpm == 3.5 and self.emitter_type != EmitterType.FIN_TUBE_BASEBOARD:
                 self.design_gpm = specs["design_gpm"]
+
+    def estimate_output_and_delta_t(
+        self,
+        supply_temp_f: float,
+        room_temp_f: float = 68.0,
+        flow_gpm: float | None = None,
+    ) -> tuple[float, float]:
+        """
+        Estimates (output_btu_per_hr, zone_delta_t_f) for this emitter at a given supply
+        water temperature and room air temperature.
+
+        When passive `elements` are configured, solves the coupled water-to-air heat transfer
+        and mass-flow energy balance self-consistently. When `elements` is empty, falls back
+        to the configured `design_delta_t_f` and `design_gpm`.
+        """
+        gpm = max(0.1, flow_gpm if flow_gpm is not None else self.design_gpm)
+        if not self.elements:
+            dt = min(self.design_delta_t_f, max(0.0, supply_temp_f - room_temp_f))
+            return 500.0 * gpm * dt, dt
+
+        return solve_elements_output_and_delta_t(
+            elements=self.elements,
+            supply_temp_f=supply_temp_f,
+            room_temp_f=room_temp_f,
+            flow_gpm=gpm,
+        )
 
 
 @dataclass(kw_only=True)

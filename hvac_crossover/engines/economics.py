@@ -32,8 +32,7 @@ class EconomicsEngine:
             rate_override=telemetry.get("elec_rate_override") if telemetry else None,
         )
         if isinstance(boiler, ModulatingBoilerProducer):
-            return_temp = telemetry.get("boiler_return_temp") if telemetry else None
-            boiler_eff = boiler.efficiency_at(load_btu=load_btu, return_water_temp_f=return_temp)
+            boiler_eff = boiler.efficiency_at(load_btu=load_btu)
         else:
             boiler_eff = getattr(boiler, "rated_afue", 0.81)
 
@@ -179,6 +178,7 @@ class EconomicsEngine:
         telemetry: dict[str, Any] | None = None,
         part_load: bool = True,
         safety_band_f: float = 5.0,
+        load_fraction: float | None = None,
     ) -> tuple[float, float]:
         """
         Returns (delivered_cost_per_mmbtu, effective_cop_or_efficiency) for a delivery unit.
@@ -189,7 +189,11 @@ class EconomicsEngine:
             if not producer.is_within_envelope(outdoor_temp_f, safety_band_f=safety_band_f):
                 return float("inf"), 0.0
 
-            base_cop = producer.cop_at(outdoor_temp_f, part_load=part_load)
+            base_cop = producer.cop_at_load(
+                outdoor_temp_f,
+                load_fraction=load_fraction,
+                part_load=part_load,
+            )
             if isinstance(delivery_unit, MiniSplitHead):
                 eff_cop = delivery_unit.effective_cop(base_cop, outdoor_temp_f)
             else:
@@ -203,27 +207,30 @@ class EconomicsEngine:
             return cost_mmbtu, eff_cop
 
         elif isinstance(producer, ModulatingBoilerProducer):
-            return_temp = telemetry.get("boiler_return_temp") if telemetry else None
             calc_telemetry = dict(telemetry) if telemetry else {}
-            if return_temp is None:
-                active_ems = calc_telemetry.get("active_emitters")
-                if active_ems is None and isinstance(delivery_unit, HydronicEmitter):
-                    active_ems = [delivery_unit]
-                if active_ems:
-                    return_temp = producer.estimate_return_temperature(
-                        active_emitters=active_ems,
-                        outdoor_temp_f=outdoor_temp_f,
-                    )
-                    calc_telemetry["boiler_return_temp"] = return_temp
+            active_ems = calc_telemetry.get("active_emitters")
+            if active_ems is None and isinstance(delivery_unit, HydronicEmitter):
+                active_ems = [delivery_unit]
+            if active_ems:
+                call_mins = 0.0
+                raw_calls = calc_telemetry.get("boiler_call_minutes")
+                if isinstance(raw_calls, dict):
+                    call_mins = float(raw_calls.get(producer.id, 0.0))
+                elif isinstance(raw_calls, int | float):
+                    call_mins = float(raw_calls)
+                room_temps = calc_telemetry.get("room_temps_by_zone")
+                state = producer.estimate_hydronic_state(
+                    active_emitters=active_ems,
+                    outdoor_temp_f=outdoor_temp_f,
+                    room_temps_by_zone=room_temps if isinstance(room_temps, dict) else None,
+                    call_minutes=call_mins,
+                    load_btu=load_btu,
+                )
+                eff = state.efficiency
+            else:
+                eff = producer.efficiency_at(load_btu=load_btu)
 
-            eff = producer.efficiency_at(load_btu=load_btu, return_water_temp_f=return_temp)
-            cost_mmbtu = producer.delivered_cost_per_mmbtu(
-                outdoor_temp_f=outdoor_temp_f,
-                tariffs=tariffs,
-                load_btu=load_btu,
-                telemetry=calc_telemetry,
-                part_load=part_load,
-            )
+            cost_mmbtu = producer.cost_per_mmbtu_at_efficiency(tariffs, eff)
             return cost_mmbtu, eff
 
         else:
@@ -250,6 +257,7 @@ class EconomicsEngine:
         telemetry: dict[str, Any] | None = None,
         part_load: bool = True,
         safety_band_f: float = 5.0,
+        load_fraction: float | None = None,
     ) -> list[tuple[DeliveryUnit, float, float]]:
         """
         Ranks all delivery units in a space from lowest cost to highest cost per delivered MMBtu.
@@ -266,6 +274,7 @@ class EconomicsEngine:
                 telemetry=telemetry,
                 part_load=part_load,
                 safety_band_f=safety_band_f,
+                load_fraction=load_fraction,
             )
             ranked.append((d, cost, eff))
 

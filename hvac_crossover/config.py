@@ -35,3 +35,11 @@ class CoordinatorConfig:
     # Setpoint Plateau Maintenance
     # Degrees in °F inside comfort boundary where an inverter head maintains plateau rather than idling
     deadband_maintenance_buffer_f: float = 0.5
+
+    # Physics-Based Recovery & Capacity Shortfall Thresholds
+    # Time horizon (hours) over which thermal deficit is converted to required recovery heating rate
+    # for computing load-dependent heat pump COP.
+    recovery_horizon_hours: float = 1.0
+    # Minimum acceptable net temperature rise rate (°F/hr) when calling for heat; below this
+    # threshold a producer is treated as experiencing a true capacity shortfall.
+    min_progress_rate_f_per_hr: float = 0.5

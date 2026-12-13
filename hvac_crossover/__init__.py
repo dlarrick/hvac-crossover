@@ -9,7 +9,10 @@ from .engines import ArbitratorEngine, EconomicsEngine, RecoveryEngine
 from .models import (
     HYDRONIC_EMITTER_CHARACTERISTICS,
     AtmosphericBoilerProducer,
+    BoilerHydronicState,
+    BoilerResetMode,
     ComfortRange,
+    CondensingState,
     DeliveryUnit,
     Diagnostics,
     DispatchPlan,
@@ -19,6 +22,7 @@ from .models import (
     FurnaceRegister,
     HvacAction,
     HvacMode,
+    HydronicElement,
     HydronicEmitter,
     InverterHeatPumpProducer,
     MiniSplitHead,
@@ -28,6 +32,7 @@ from .models import (
     ProducerDirective,
     ProducerProfileFactory,
     ProducerType,
+    RecoveryMode,
     SharedBoilerRole,
     SmartRadiatorValve,
     Space,
@@ -40,7 +45,7 @@ from .models import (
     TariffSchedule,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 __all__ = [
     "CoordinatorConfig",
     "DualFuelCoordinator",
@@ -55,8 +60,12 @@ __all__ = [
     "NetMeteringMode",
     "SharedBoilerRole",
     "SystemPhase",
+    "BoilerResetMode",
+    "CondensingState",
+    "RecoveryMode",
     "TariffSchedule",
     "Producer",
+    "BoilerHydronicState",
     "InverterHeatPumpProducer",
     "ModulatingBoilerProducer",
     "AtmosphericBoilerProducer",
@@ -65,6 +74,7 @@ __all__ = [
     "ProducerProfileFactory",
     "DeliveryUnit",
     "MiniSplitHead",
+    "HydronicElement",
     "HydronicEmitter",
     "FurnaceRegister",
     "SmartRadiatorValve",

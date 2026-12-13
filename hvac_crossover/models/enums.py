@@ -80,3 +80,26 @@ class SystemPhase(str, Enum):
     PASSIVE_VENTILATION = "passive_ventilation"
     NIGHT_SLEEP = "night_sleep"
     AWAY_COAST = "away_coast"
+
+
+class BoilerResetMode(str, Enum):
+    """Supply water temperature reset strategy for modulating boilers."""
+
+    FIXED = "fixed"
+    OUTDOOR_RESET = "outdoor_reset"
+    DEMAND_RAMP = "demand_ramp"
+
+
+class CondensingState(str, Enum):
+    """Flue-gas condensing operational regime for a modulating boiler."""
+
+    CONDENSING = "condensing"
+    MARGINAL = "marginal"
+    DRY = "dry"
+
+
+class RecoveryMode(str, Enum):
+    """Per-space recovery aggressiveness policy."""
+
+    AUTO = "auto"
+    RAPID_ALL_SOURCES = "rapid_all_sources"

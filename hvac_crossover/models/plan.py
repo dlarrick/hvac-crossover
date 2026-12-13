@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from .enums import HvacAction, HvacMode, SystemPhase
+from .enums import CondensingState, HvacAction, HvacMode, RecoveryMode, SystemPhase
 
 
 @dataclass
@@ -16,6 +16,8 @@ class SpaceDirective:
     active_delivery_unit_ids: list[str] = field(default_factory=list)
     active_producer_id: str | None = None
     explanation: str = ""
+    supplemental_active: bool = False
+    recovery_mode: RecoveryMode = RecoveryMode.AUTO
 
 
 @dataclass
@@ -27,9 +29,11 @@ class ProducerDirective:
     is_active: bool
     active_zones: list[str] = field(default_factory=list)
     estimated_load_btu: float = 0.0
+    estimated_supply_temp_f: float | None = None
     estimated_return_temp_f: float | None = None
     estimated_efficiency: float | None = None
-    condensing_state: str | None = None
+    condensing_state: CondensingState | None = None
+    boiler_call_minutes: float | None = None
 
 
 @dataclass
@@ -42,9 +46,11 @@ class Diagnostics:
     space_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
     space_cops: dict[str, float] = field(default_factory=dict)
     space_crossover_temps: dict[str, float] = field(default_factory=dict)
+    space_hp_load_fractions: dict[str, float] = field(default_factory=dict)
+    boiler_supply_temps: dict[str, float] = field(default_factory=dict)
     boiler_return_temps: dict[str, float] = field(default_factory=dict)
     boiler_efficiencies: dict[str, float] = field(default_factory=dict)
-    boiler_condensing_states: dict[str, str] = field(default_factory=dict)
+    boiler_condensing_states: dict[str, CondensingState] = field(default_factory=dict)
     explanations: list[str] = field(default_factory=list)
 
 
