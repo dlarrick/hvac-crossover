@@ -35,6 +35,7 @@ hvac-crossover/
 │   ├── test_coordinator.py         # End-to-end evaluation pipeline dispatch tests
 │   ├── test_economics.py           # Marginal costs, efficiency curves, cycling deratings
 │   ├── test_generic_profiles.py    # Baseline profile validation and interpolation
+│   ├── test_hydronic_recovery.py   # Demand-ramp hydronics, hybrid zones, load-dependent COP, boiler coalitions, shortfall & rapid recovery
 │   └── test_recovery.py            # Setback recovery detection and thermal energy math
 ├── pyproject.toml                  # Packaging and build specification (PEP 517/621)
 └── README.md                       # High-level overview and mathematical primer
@@ -47,11 +48,12 @@ hvac-crossover/
 ### A. DualFuelCoordinator (`coordinator.py`)
 The central orchestrator. When `evaluate()` or `evaluate_conditions()` is called, it executes the pipeline:
 1. **Phase Determination:** `RecoveryEngine` checks thermal deficits across spaces to select `SETBACK_RECOVERY` or `PLATEAU_MAINTENANCE`.
-2. **Economic Ranking:** `EconomicsEngine` derives dynamic crossover temperature $T_{\text{cross}}$ and ranks emitters per space by delivered $/MMBtu.
-3. **Candidate Emitter Selection:** Spaces pick their primary candidate emitter based on phase, demand, and economics.
-4. **Shared Hydronic Zone Arbitration:** `ArbitratorEngine` checks multi-space boiler zone couplings. If the primary space is satisfied or not calling, secondary spaces fall back to their next best viable emitter (e.g. mini-split) within safety limits.
-5. **ODU Mode Lock Arbitration:** `ArbitratorEngine` resolves opposing heat/cool demands across indoor heads sharing a single-refrigerant multi-split condenser.
-6. **Directive Synthesis:** Generates immutable `SpaceDirective` and `ProducerDirective` objects inside a `DispatchPlan`.
+2. **Demand & ODU Capacity Sharing:** Computes per-space heat loss (scaled by `Space.load_factor`), recovery heating rate, available ODU-shared heat pump capacity (`max_capacity_at()`), and inverter `load_fraction` for load-interpolated COP (`cop_at_load`).
+3. **Multi-Zone Boiler Coalition Evaluation:** Solves zone interdependence via top-down fixed-point pruning—evaluating eligible active hydronic zones jointly (primary-secondary bypass, continuous demand-ramp / ODR / fixed supply temp, hybrid element dissipation, and min-fire short-cycling) and cascading `PRIMARY` pruning to `SECONDARY` shared-zone spaces.
+4. **Candidate Selection, Capacity Shortfall & Comfort Lever:** Picks the winning emitter economically, applies true physical capacity-shortfall overrides (`min_progress_rate_f_per_hr`, including protecting calling `PRIMARY` spaces on shared zones as boiler-only when `SECONDARY` has an HP shortfall/lockout), or engages all viable heating sources when `RecoveryMode.RAPID_ALL_SOURCES` is requested.
+5. **Shared Hydronic Zone Arbitration:** `ArbitratorEngine` checks multi-space boiler zone couplings. If the primary space is satisfied or not calling, secondary spaces fall back to their next best viable emitter (e.g. mini-split) within safety limits.
+6. **ODU Mode Lock Arbitration:** `ArbitratorEngine` resolves opposing heat/cool demands across indoor heads sharing a single-refrigerant multi-split condenser.
+7. **Directive Synthesis:** Generates `SpaceDirective`, `ProducerDirective` (with `estimated_supply_temp_f`, `estimated_return_temp_f`, `estimated_load_btu`, `condensing_state`, `boiler_call_minutes`), and `Diagnostics` inside a `DispatchPlan`.
 
 ### B. Hardware Arbitration (`engines/arbitrator.py`)
 Enforces physical and equipment constraints:
@@ -60,9 +62,9 @@ Enforces physical and equipment constraints:
 
 ### C. Economics Engine (`engines/economics.py`)
 Computes marginal delivered heating cost per million BTU:
-$$\text{Cost}_{\text{elec}} = \frac{P_{\text{elec}}}{\text{COP}(T_{\text{ambient}}) \times 0.003412}$$
-$$\text{Cost}_{\text{gas}} = \frac{P_{\text{gas}}}{\text{AFUE} \times 0.100}$$
-Accounts for modulation part-load ratios, boiler return water dew point efficiency shifts, and short-cycling standby losses.
+$$\text{Cost}_{\text{elec}} = \frac{P_{\text{elec}}}{\text{COP}(T_{\text{ambient}}, \text{load\_fraction}) \times 0.003412}$$
+$$\text{Cost}_{\text{gas}} = \frac{P_{\text{gas}}}{\eta_{\text{boiler}} \times 0.100}$$
+Accounts for inverter part-load vs. full-load COP blending, continuous demand-ramp / ODR / fixed boiler reset curves, nonlinear fin-tube ($\Delta T^{1.518}$) and linear forced-convection kickspace ($\Delta T^{1.0}$) zone element heat transfer, decoupler bypass mixing, flue-gas dew-point efficiency shifts, and burner min-fire short-cycling losses.
 
 ---
 

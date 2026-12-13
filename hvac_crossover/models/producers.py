@@ -7,8 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .delivery import HYDRONIC_EMITTER_CHARACTERISTICS
-from .enums import FuelType, ProducerType
+from .delivery import HYDRONIC_EMITTER_CHARACTERISTICS, solve_elements_output_and_delta_t
+from .enums import BoilerResetMode, CondensingState, FuelType, ProducerType
 
 NATURAL_GAS_CONDENSING_CURVE: dict[float, float] = {
     80.0: 0.965,
@@ -147,6 +147,32 @@ class InverterHeatPumpProducer(Producer):
             return interpolate_points(self.cop_curve_part_load, outdoor_temp_f)
         return interpolate_points(self.cop_curve_full_load, outdoor_temp_f)
 
+    def cop_at_load(
+        self,
+        outdoor_temp_f: float,
+        load_fraction: float | None = None,
+        part_load: bool = False,
+    ) -> float:
+        """
+        Interpolates COP as a continuous function of inverter load fraction (0.0 to 1.0):
+        - load_fraction <= 0.35 -> part-load COP curve (sweet spot)
+        - load_fraction >= 0.85 -> full-load COP curve (high-output recovery)
+        - linearly blends in between.
+        Falls back to `cop_at(outdoor_temp_f, part_load=part_load)` when `load_fraction` is None
+        or no `cop_curve_part_load` is defined.
+        """
+        if load_fraction is None or not self.cop_curve_part_load:
+            return self.cop_at(outdoor_temp_f, part_load=part_load)
+
+        cop_part = interpolate_points(self.cop_curve_part_load, outdoor_temp_f)
+        cop_full = interpolate_points(self.cop_curve_full_load, outdoor_temp_f)
+        if load_fraction <= 0.35:
+            return cop_part
+        if load_fraction >= 0.85:
+            return cop_full
+        blend = (load_fraction - 0.35) / (0.85 - 0.35)
+        return cop_part + (cop_full - cop_part) * blend
+
     def max_capacity_at(self, outdoor_temp_f: float) -> float:
         """Interpolates maximum heating capacity in BTU/h at outdoor ambient temperature."""
         if outdoor_temp_f < self.min_operational_temp_f:
@@ -170,12 +196,26 @@ class InverterHeatPumpProducer(Producer):
         return elec_cost / (cop * 0.0034121416)
 
 
+@dataclass(frozen=True)
+class BoilerHydronicState:
+    """Evaluated hydronic operating point for a modulating condensing boiler."""
+
+    supply_temp_f: float
+    return_temp_f: float
+    total_output_btu: float
+    bypass_ratio: float
+    efficiency: float
+    condensing_state: CondensingState
+    short_cycling: bool
+
+
 @dataclass
 class ModulatingBoilerProducer(Producer):
     """
     Modulating-condensing (Mod-Con) hydronic boiler (e.g. Burnham Alta 150).
     Supports Natural Gas and Propane (LP) with physics-based condensing dew-point curves,
-    primary-secondary decoupler bypass mixing, turndown limits, and short-cycling penalty modeling.
+    primary-secondary decoupler bypass mixing, continuous demand-ramp / ODR / fixed reset modes,
+    turndown limits, and short-cycling penalty modeling.
     """
 
     producer_type: ProducerType = field(default=ProducerType.MODULATING_BOILER, init=False)
@@ -186,7 +226,11 @@ class ModulatingBoilerProducer(Producer):
     _min_fire_btu: float | None = field(default=None, repr=False)
     cycling_degradation_factor: float = 0.14  # ASHRAE/DOE Cd cycling loss coefficient
     primary_flow_gpm: float = 12.0  # Decoupler primary loop circulator flow rate
-    has_outdoor_reset: bool = False  # True if equipped with outdoor reset supply sensor
+    has_outdoor_reset: bool = False  # Legacy flag; True implies BoilerResetMode.OUTDOOR_RESET
+    reset_mode: BoilerResetMode = BoilerResetMode.FIXED
+    demand_ramp_base_temp_f: float = 135.0
+    demand_ramp_rate_f_per_min: float = 0.5  # Continuous rate (e.g. 10°F per 20 minutes)
+    demand_ramp_max_temp_f: float = 180.0
 
     def __init__(
         self,
@@ -200,6 +244,10 @@ class ModulatingBoilerProducer(Producer):
         cycling_degradation_factor: float = 0.14,
         primary_flow_gpm: float = 12.0,
         has_outdoor_reset: bool = False,
+        reset_mode: BoilerResetMode | None = None,
+        demand_ramp_base_temp_f: float = 135.0,
+        demand_ramp_rate_f_per_min: float = 0.5,
+        demand_ramp_max_temp_f: float = 180.0,
     ) -> None:
         super().__init__(
             id=id,
@@ -214,6 +262,21 @@ class ModulatingBoilerProducer(Producer):
         self.cycling_degradation_factor = cycling_degradation_factor
         self.primary_flow_gpm = primary_flow_gpm
         self.has_outdoor_reset = has_outdoor_reset
+        if reset_mode is not None:
+            self.reset_mode = reset_mode
+            self.has_outdoor_reset = reset_mode == BoilerResetMode.OUTDOOR_RESET
+        else:
+            self.reset_mode = BoilerResetMode.OUTDOOR_RESET if has_outdoor_reset else BoilerResetMode.FIXED
+        self.demand_ramp_base_temp_f = demand_ramp_base_temp_f
+        self.demand_ramp_rate_f_per_min = demand_ramp_rate_f_per_min
+        self.demand_ramp_max_temp_f = demand_ramp_max_temp_f
+
+    @property
+    def effective_reset_mode(self) -> BoilerResetMode:
+        """Resolves active reset mode, honoring runtime mutation of legacy `has_outdoor_reset`."""
+        if self.reset_mode == BoilerResetMode.FIXED and self.has_outdoor_reset:
+            return BoilerResetMode.OUTDOOR_RESET
+        return self.reset_mode
 
     @property
     def min_fire_btu(self) -> float:
@@ -228,85 +291,229 @@ class ModulatingBoilerProducer(Producer):
     def min_fire_btu(self, value: float | None) -> None:
         self._min_fire_btu = value
 
-    def estimate_return_temperature(
+    def estimate_supply_temperature(
         self,
         active_emitters: Sequence[Any] | None = None,
         outdoor_temp_f: float | None = None,
+        call_minutes: float = 0.0,
     ) -> float:
         """
-        Calculates physically grounded return water temperature accounting for:
-        1. Emitter design supply temperature requirements and outdoor reset curves.
-        2. Hydraulic decoupler bypass mixing (flow ratio alpha = sum(Q_zones) / Q_primary).
-        3. Emitter temperature drop (Delta T).
+        Determines boiler target supply water temperature (°F) based on configured reset mode:
+        - DEMAND_RAMP: continuous linear ramp from base temp at `demand_ramp_rate_f_per_min`
+          up to `demand_ramp_max_temp_f` over elapsed continuous call duration.
+        - OUTDOOR_RESET: linear interpolation between 0°F and 65°F outdoor across active emitters.
+        - FIXED: highest design supply water temperature among active emitters (default 160°F).
         """
-        if not active_emitters:
-            # Baseline when idle or no emitters specified: single baseline fin-tube baseboard
-            # 160 - (3.5 / 12.0) * 20 = 154.167°F
-            return 154.2
+        mode = self.effective_reset_mode
+        if mode == BoilerResetMode.DEMAND_RAMP:
+            elapsed = max(0.0, float(call_minutes))
+            ramped = self.demand_ramp_base_temp_f + (self.demand_ramp_rate_f_per_min * elapsed)
+            return min(self.demand_ramp_max_temp_f, max(self.demand_ramp_base_temp_f, ramped))
 
-        # Group emitters by zone_id to determine zone-level flow and supply requirement
+        if not active_emitters:
+            return 160.0
+
+        supply_temps: list[float] = []
+        for e in active_emitters:
+            if mode == BoilerResetMode.OUTDOOR_RESET and outdoor_temp_f is not None:
+                t_od = max(0.0, min(65.0, outdoor_temp_f))
+                odr_range = getattr(e, "odr_temp_range", None)
+                if odr_range is None:
+                    etype = getattr(e, "emitter_type", None)
+                    specs = HYDRONIC_EMITTER_CHARACTERISTICS.get(etype)
+                    odr_range = specs.get("odr_temp_range") if specs else (180.0, 120.0)
+                t_0, t_65 = odr_range
+                t_sup = t_65 + (t_0 - t_65) * ((65.0 - t_od) / 65.0)
+            else:
+                t_sup = getattr(e, "design_water_temp_f", 160.0)
+            supply_temps.append(t_sup)
+
+        return max(supply_temps) if supply_temps else 160.0
+
+    def estimate_hydronic_state(
+        self,
+        active_emitters: Sequence[Any] | None = None,
+        outdoor_temp_f: float | None = None,
+        room_temps_by_zone: dict[str, float] | None = None,
+        call_minutes: float = 0.0,
+        load_btu: float | None = None,
+    ) -> BoilerHydronicState:
+        """
+        Computes coupled supply temperature, blended primary-loop return temperature,
+        total emitter heat output, bypass ratio, efficiency, condensing state, and
+        short-cycling status.
+
+        When any active zone emitter defines passive `elements`, sums physical element
+        heat transfer at `(T_supply, T_room)` and applies primary-loop energy balance
+        (with reverse-bypass dilution if secondary flow exceeds primary flow).
+        When no emitters define `elements`, preserves the legacy design-Delta-T decoupler
+        formulation.
+        """
+        t_supply = self.estimate_supply_temperature(
+            active_emitters=active_emitters,
+            outdoor_temp_f=outdoor_temp_f,
+            call_minutes=call_minutes,
+        )
+        if not active_emitters:
+            # Baseline when idle or no emitters specified
+            if self.effective_reset_mode == BoilerResetMode.DEMAND_RAMP:
+                ret_idle = max(68.0, t_supply - (3.5 / max(1.0, self.primary_flow_gpm)) * 10.0)
+            else:
+                ret_idle = 154.2
+            eff_idle = self.efficiency_at(load_btu=load_btu, return_water_temp_f=ret_idle)
+            return BoilerHydronicState(
+                supply_temp_f=t_supply,
+                return_temp_f=ret_idle,
+                total_output_btu=0.0,
+                bypass_ratio=1.0,
+                efficiency=eff_idle,
+                condensing_state=self.condensing_state(ret_idle),
+                short_cycling=False,
+            )
+
+        # Group emitters by zone_id
         zones: dict[str, list[Any]] = {}
         for em in active_emitters:
             zid = getattr(em, "zone_id", "z1")
             zones.setdefault(zid, []).append(em)
 
-        supply_temps: list[float] = []
-        zone_flows: list[float] = []
-        zone_delta_ts: list[float] = []
-
-        for zid, ems in zones.items():
-            # Zone flow rate is governed by maximum or configured emitter in zone
-            z_flow = max((getattr(e, "design_gpm", 3.5) for e in ems), default=3.5)
-            zone_flows.append(z_flow)
-
-            # Average design delta T across emitters in this zone
-            z_dt = sum(getattr(e, "design_delta_t_f", 20.0) for e in ems) / len(ems)
-            zone_delta_ts.append(z_dt)
-
-            # Target supply water temperature
-            for e in ems:
-                if self.has_outdoor_reset and outdoor_temp_f is not None:
-                    # Outdoor reset interpolation between 0°F and 65°F outdoor
-                    t_od = max(0.0, min(65.0, outdoor_temp_f))
-                    odr_range = getattr(e, "odr_temp_range", None)
-                    if odr_range is None:
-                        etype = getattr(e, "emitter_type", None)
-                        specs = HYDRONIC_EMITTER_CHARACTERISTICS.get(etype)
-                        odr_range = specs.get("odr_temp_range") if specs else (180.0, 120.0)
-                    t_0, t_65 = odr_range
-                    t_sup = t_65 + (t_0 - t_65) * ((65.0 - t_od) / 65.0)
-                else:
-                    t_sup = getattr(e, "design_water_temp_f", 160.0)
-                supply_temps.append(t_sup)
-
-        # 1. Governing Supply Temp: maximum required by any active emitter
-        t_supply_req = max(supply_temps) if supply_temps else 160.0
-
-        # 2. Decoupler Flow Ratio (alpha = sum(Q_zones) / Q_primary)
-        total_zone_flow = sum(zone_flows)
         q_prim = max(1.0, self.primary_flow_gpm)
+        has_physical_elements = any(bool(getattr(em, "elements", ())) for em in active_emitters)
+
+        if has_physical_elements:
+            zone_flows: dict[str, float] = {}
+            for zid, ems in zones.items():
+                zone_flows[zid] = max(0.1, max((getattr(e, "design_gpm", 3.5) for e in ems), default=3.5))
+
+            total_zone_flow = sum(zone_flows.values())
+            bypass_ratio = max(0.0, 1.0 - (total_zone_flow / q_prim))
+            max_out = self.nominal_btu * self.rated_afue if self.nominal_btu > 0 else 0.0
+
+            def eval_zones_at_sec_supply(t_sec_sup: float) -> tuple[float, float]:
+                tot_q = 0.0
+                weighted_ret = 0.0
+                for zid, ems in zones.items():
+                    q_z = zone_flows[zid]
+                    t_room = room_temps_by_zone.get(zid, 68.0) if room_temps_by_zone else 68.0
+                    # Combine physical elements across emitters sharing this zone_id
+                    zone_elements = [el for e in ems for el in getattr(e, "elements", ())]
+                    if zone_elements:
+                        q_zone, dt_zone = solve_elements_output_and_delta_t(
+                            elements=zone_elements,
+                            supply_temp_f=t_sec_sup,
+                            room_temp_f=t_room,
+                            flow_gpm=q_z,
+                        )
+                    else:
+                        avg_dt = sum(getattr(e, "design_delta_t_f", 20.0) for e in ems) / len(ems)
+                        dt_zone = min(avg_dt, max(0.0, t_sec_sup - t_room))
+                        q_zone = 500.0 * q_z * dt_zone
+                    tot_q += q_zone
+                    weighted_ret += q_z * (t_sec_sup - dt_zone)
+                t_ret_sec = weighted_ret / total_zone_flow if total_zone_flow > 0 else t_sec_sup
+                return tot_q, t_ret_sec
+
+            if total_zone_flow <= q_prim:
+                total_q, _ = eval_zones_at_sec_supply(t_supply)
+                if max_out > 0:
+                    total_q = min(total_q, max_out)
+                t_return = t_supply - (total_q / (500.0 * q_prim))
+            else:
+                # Reverse bypass dilution when secondary flow exceeds primary flow
+                t_sec_sup = t_supply
+                total_q = 0.0
+                t_ret_sec = t_supply
+                for _ in range(30):
+                    total_q, t_ret_sec = eval_zones_at_sec_supply(t_sec_sup)
+                    t_sec_new = (q_prim * t_supply + (total_zone_flow - q_prim) * t_ret_sec) / total_zone_flow
+                    if abs(t_sec_new - t_sec_sup) < 0.02:
+                        t_sec_sup = t_sec_new
+                        break
+                    t_sec_sup = 0.5 * t_sec_sup + 0.5 * t_sec_new
+                total_q, t_ret_sec = eval_zones_at_sec_supply(t_sec_sup)
+                if max_out > 0 and total_q > max_out:
+                    total_q = max_out
+                    t_return = t_supply - (total_q / (500.0 * q_prim))
+                else:
+                    t_return = t_ret_sec
+
+            # Effective firing load for burner short-cycling check:
+            # When physical emitter elements are modeled, total_q is the actual steady rate
+            # the boiler must fire into the water during the call; short-cycling occurs when
+            # active emitter dissipation falls below the burner's minimum firing output.
+            base_eff = self.efficiency_at(load_btu=None, return_water_temp_f=t_return)
+            min_fire_output = self.min_fire_btu * base_eff
+            short_cycling = self.min_fire_btu > 0 and total_q < min_fire_output
+            equiv_input_load = total_q / base_eff if base_eff > 0 else total_q
+            eff = self.efficiency_at(load_btu=equiv_input_load, return_water_temp_f=t_return)
+            return BoilerHydronicState(
+                supply_temp_f=t_supply,
+                return_temp_f=t_return,
+                total_output_btu=total_q,
+                bypass_ratio=bypass_ratio,
+                efficiency=eff,
+                condensing_state=self.condensing_state(t_return),
+                short_cycling=short_cycling,
+            )
+
+        # Legacy design-Delta-T decoupler path (no physical elements configured)
+        zone_flows_list: list[float] = []
+        zone_delta_ts: list[float] = []
+        for ems in zones.values():
+            zone_flows_list.append(max((getattr(e, "design_gpm", 3.5) for e in ems), default=3.5))
+            zone_delta_ts.append(sum(getattr(e, "design_delta_t_f", 20.0) for e in ems) / len(ems))
+
+        total_zone_flow = sum(zone_flows_list)
         alpha = min(1.0, total_zone_flow / q_prim)
-
-        # 3. Average emitter Delta T across active zones
         avg_delta_t = sum(zone_delta_ts) / len(zone_delta_ts) if zone_delta_ts else 20.0
+        t_return = t_supply - (alpha * avg_delta_t)
+        total_q = 500.0 * q_prim * max(0.0, t_supply - t_return)
+        eff = self.efficiency_at(load_btu=load_btu, return_water_temp_f=t_return)
+        short_cycling = load_btu is not None and self.min_fire_btu > 0 and load_btu < self.min_fire_btu
+        return BoilerHydronicState(
+            supply_temp_f=t_supply,
+            return_temp_f=t_return,
+            total_output_btu=total_q,
+            bypass_ratio=max(0.0, 1.0 - alpha),
+            efficiency=eff,
+            condensing_state=self.condensing_state(t_return),
+            short_cycling=short_cycling,
+        )
 
-        # 4. Blended Return Water Temperature: T_return = T_supply - alpha * Delta_T
-        return t_supply_req - (alpha * avg_delta_t)
+    def estimate_return_temperature(
+        self,
+        active_emitters: Sequence[Any] | None = None,
+        outdoor_temp_f: float | None = None,
+        room_temps_by_zone: dict[str, float] | None = None,
+        call_minutes: float = 0.0,
+    ) -> float:
+        """
+        Calculates physically grounded return water temperature accounting for:
+        1. Boiler reset mode (fixed, outdoor reset, or continuous demand-ramp).
+        2. Physical emitter heat transfer vs. supply & room temperature (when elements configured).
+        3. Hydraulic decoupler bypass mixing across active zones.
+        """
+        return self.estimate_hydronic_state(
+            active_emitters=active_emitters,
+            outdoor_temp_f=outdoor_temp_f,
+            room_temps_by_zone=room_temps_by_zone,
+            call_minutes=call_minutes,
+        ).return_temp_f
 
-    def condensing_state(self, return_water_temp_f: float) -> str:
-        """Categorizes condensing operation into 'condensing', 'marginal', or 'dry'."""
+    def condensing_state(self, return_water_temp_f: float) -> CondensingState:
+        """Categorizes condensing operation into CondensingState enum values."""
         if self.fuel_type == FuelType.PROPANE:
             if return_water_temp_f <= 100.0:
-                return "condensing"
+                return CondensingState.CONDENSING
             if return_water_temp_f <= 120.0:
-                return "marginal"
-            return "dry"
+                return CondensingState.MARGINAL
+            return CondensingState.DRY
 
         if return_water_temp_f <= 110.0:
-            return "condensing"
+            return CondensingState.CONDENSING
         if return_water_temp_f <= 130.0:
-            return "marginal"
-        return "dry"
+            return CondensingState.MARGINAL
+        return CondensingState.DRY
 
     def efficiency_at(
         self,
@@ -336,6 +543,18 @@ class ModulatingBoilerProducer(Producer):
 
         return base_eff
 
+    def cost_per_mmbtu_at_efficiency(self, tariffs: Any, efficiency: float) -> float:
+        """Computes delivered $/MMBtu for this boiler's fuel at a given in-situ efficiency."""
+        if efficiency <= 0:
+            return 0.0
+        if self.fuel_type == FuelType.PROPANE:
+            fuel_cost_per_mmbtu = tariffs.propane_cost_per_gal / 0.0915 if tariffs.propane_cost_per_gal > 0 else 0.0
+            return fuel_cost_per_mmbtu / efficiency
+        if self.fuel_type == FuelType.OIL:
+            fuel_cost_per_mmbtu = tariffs.oil_cost_per_gal / 0.1385 if tariffs.oil_cost_per_gal > 0 else 0.0
+            return fuel_cost_per_mmbtu / efficiency
+        return tariffs.gas_cost_per_therm / (efficiency * 0.100)
+
     def delivered_cost_per_mmbtu(
         self,
         outdoor_temp_f: float,
@@ -344,24 +563,28 @@ class ModulatingBoilerProducer(Producer):
         telemetry: dict[str, Any] | None = None,
         part_load: bool = False,
     ) -> float:
-        return_temp = telemetry.get("boiler_return_temp") if telemetry else None
-        if return_temp is None and telemetry and "active_emitters" in telemetry:
-            return_temp = self.estimate_return_temperature(
-                telemetry["active_emitters"],
+        eff: float | None = None
+        if telemetry and "active_emitters" in telemetry:
+            call_mins = 0.0
+            raw_calls = telemetry.get("boiler_call_minutes")
+            if isinstance(raw_calls, dict):
+                call_mins = float(raw_calls.get(self.id, 0.0))
+            elif isinstance(raw_calls, int | float):
+                call_mins = float(raw_calls)
+            room_temps = telemetry.get("room_temps_by_zone")
+            state = self.estimate_hydronic_state(
+                active_emitters=telemetry["active_emitters"],
                 outdoor_temp_f=outdoor_temp_f,
+                room_temps_by_zone=room_temps if isinstance(room_temps, dict) else None,
+                call_minutes=call_mins,
+                load_btu=load_btu,
             )
+            eff = state.efficiency
 
-        eff = self.efficiency_at(load_btu=load_btu, return_water_temp_f=return_temp)
+        if eff is None:
+            eff = self.efficiency_at(load_btu=load_btu)
 
-        if self.fuel_type == FuelType.PROPANE:
-            fuel_cost_per_mmbtu = tariffs.propane_cost_per_gal / 0.0915 if tariffs.propane_cost_per_gal > 0 else 0.0
-            return fuel_cost_per_mmbtu / eff if eff > 0 else 0.0
-
-        if self.fuel_type == FuelType.OIL:
-            fuel_cost_per_mmbtu = tariffs.oil_cost_per_gal / 0.1385 if tariffs.oil_cost_per_gal > 0 else 0.0
-            return fuel_cost_per_mmbtu / eff if eff > 0 else 0.0
-
-        return tariffs.gas_cost_per_therm / (eff * 0.100) if eff > 0 else 0.0
+        return self.cost_per_mmbtu_at_efficiency(tariffs, eff)
 
 
 @dataclass

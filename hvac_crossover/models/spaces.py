@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from .delivery import DeliveryUnit
-from .enums import SharedBoilerRole
+from .enums import RecoveryMode, SharedBoilerRole
 
 # Whole-house gross UA per sq ft (BTU/(hr-°F-sqft)) anchored to Manual J / ASHRAE / PHIUS benchmarks:
 # - UA: Overall heat-loss coefficient (envelope conduction A/R + air infiltration) in BTU/(hr-°F),
@@ -92,6 +92,7 @@ class Space:
     ceiling_height_ft: float = 9.0
     envelope_score: float = 5.0  # 1 (uninsulated) to 10 (Passive House)
     thermal_mass: int = 3  # 1 (very low) to 5 (very high)
+    load_factor: float = 1.0  # Effective heat-loss multiplier (e.g. >1.0 for stack effect / open stairwell)
 
     # Arbitration & Priority
     priority: int = 5  # Higher values win ODU mode conflicts
@@ -154,8 +155,10 @@ class Space:
         gross_loss = self.ua_factor * delta_t
         if include_internal_gains:
             internal_gains = self.floor_area_sqft * DEFAULT_INTERNAL_GAIN_BTU_PER_HR_SQFT
-            return max(0.0, gross_loss - internal_gains)
-        return gross_loss
+            base_loss = max(0.0, gross_loss - internal_gains)
+        else:
+            base_loss = gross_loss
+        return base_loss * max(0.0, float(self.load_factor))
 
 
 @dataclass(frozen=True)
@@ -168,3 +171,4 @@ class SpaceCondition:
     comfort: ComfortRange
     window_open: bool = False
     occupied: bool = True
+    recovery_mode: RecoveryMode = RecoveryMode.AUTO
