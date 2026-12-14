@@ -47,6 +47,7 @@ class Diagnostics:
     space_cops: dict[str, float] = field(default_factory=dict)
     space_crossover_temps: dict[str, float] = field(default_factory=dict)
     space_hp_load_fractions: dict[str, float] = field(default_factory=dict)
+    odu_load_fractions: dict[str, float] = field(default_factory=dict)
     boiler_supply_temps: dict[str, float] = field(default_factory=dict)
     boiler_return_temps: dict[str, float] = field(default_factory=dict)
     boiler_efficiencies: dict[str, float] = field(default_factory=dict)

@@ -7,7 +7,7 @@ from .engines.arbitrator import ArbitratorEngine
 from .engines.economics import EconomicsEngine
 from .engines.recovery import RecoveryEngine
 from .models.delivery import DeliveryUnit, HydronicEmitter, MiniSplitHead
-from .models.enums import HvacAction, HvacMode, ProducerType, RecoveryMode, SharedBoilerRole
+from .models.enums import BoilerResetMode, HvacAction, HvacMode, ProducerType, RecoveryMode, SharedBoilerRole
 from .models.plan import Diagnostics, DispatchPlan, ProducerDirective, SpaceDirective
 from .models.producers import InverterHeatPumpProducer, ModulatingBoilerProducer
 from .models.snapshot import SystemSnapshot
@@ -152,7 +152,7 @@ class DualFuelCoordinator:
                 space_losses[space.id] = q_loss
                 space_required_rates[space.id] = q_req
 
-        # Precompute available HP capacity (ODU-shared) and load fraction per heating space
+        # Precompute available HP capacity (ODU-shared), space load fractions, and per-ODU load fractions
         hp_caps_btu: dict[str, float] = {}
         capacity_peer_ids = actively_calling_heat_ids if actively_calling_heat_ids else {s.id for s in heating_spaces}
         for space in heating_spaces:
@@ -168,6 +168,13 @@ class DualFuelCoordinator:
                 lf = 1.0
             space_hp_load_fractions[space.id] = round(lf, 3)
 
+        odu_load_fractions = self._compute_odu_load_fractions(
+            heating_spaces=heating_spaces,
+            actively_calling_heat_ids=actively_calling_heat_ids,
+            space_required_rates=space_required_rates,
+            outdoor_temp_f=snapshot.outdoor_temp,
+        )
+
         # 3A. Multi-Zone Modulating Boiler Coalition Evaluation (Top-Down Fixed-Point Pruning)
         coalition_boiler_eval = self._evaluate_boiler_coalitions(
             heating_spaces=heating_spaces,
@@ -175,6 +182,7 @@ class DualFuelCoordinator:
             snapshot=snapshot,
             space_required_rates=space_required_rates,
             space_hp_load_fractions=space_hp_load_fractions,
+            odu_load_fractions=odu_load_fractions,
         )
 
         # Identify shared boiler zones where an actively calling SECONDARY space
@@ -211,6 +219,7 @@ class DualFuelCoordinator:
                 load_btu=q_req,
                 load_fraction=lf,
                 coalition_eval=coalition_boiler_eval.get(space.id),
+                odu_load_fractions=odu_load_fractions,
             )
             if not ranked:
                 continue
@@ -229,9 +238,13 @@ class DualFuelCoordinator:
             space_cops[space.id] = round(best_eff, 2)
             ranked_by_id = {em.id: (c, ef) for em, c, ef in ranked}
 
-            # Start with all emitters of the winning type
+            # Start with all viable (non-locked-out) emitters of the winning type
             winning_type = type(best_emitter)
-            all_of_type = [e for e in space.emitters if isinstance(e, winning_type)]
+            all_of_type = [
+                e
+                for e in space.emitters
+                if isinstance(e, winning_type) and ranked_by_id.get(e.id, (float("inf"), 0.0))[0] != float("inf")
+            ]
             selected_emitters: list[DeliveryUnit] = list(all_of_type)
 
             # Comfort lever (RAPID_ALL_SOURCES) and true capacity-shortfall override apply only when actively calling
@@ -263,20 +276,36 @@ class DualFuelCoordinator:
                         f"'{forced_shared_hydronics[0].zone_id}' to support secondary space with HP shortfall."
                     )
                 else:
-                    # Check true physical capacity shortfall: unable to sustain setpoint or make nontrivial progress
+                    # Check true physical capacity shortfall: unable to sustain setpoint or make nontrivial progress.
+                    # For DEMAND_RAMP boilers, distinguish instantaneous cold-start output (`primary_cap`)
+                    # from sustainable ramped output (`sustained_cap` at `demand_ramp_max_temp_f`) so a
+                    # 150k boiler starting at 135°F is never switched off and deadlocked at t=0.
                     primary_cap = self._emitters_capacity_btu(
                         space=space,
                         emitters=selected_emitters,
                         snapshot=snapshot,
                         hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                        use_max_ramp=False,
+                    )
+                    sustained_cap = self._emitters_capacity_btu(
+                        space=space,
+                        emitters=selected_emitters,
+                        snapshot=snapshot,
+                        hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                        use_max_ramp=True,
                     )
                     net_btu = primary_cap - q_loss
-                    rise_rate = (
-                        net_btu / space.thermal_capacitance_btu_per_f
+                    sustained_net = sustained_cap - q_loss
+                    sustained_rise = (
+                        sustained_net / space.thermal_capacitance_btu_per_f
                         if space.thermal_capacitance_btu_per_f > 0
                         else float("inf")
                     )
-                    if net_btu <= 0.0 or rise_rate < self.config.min_progress_rate_f_per_hr:
+                    permanent_shortfall = (
+                        sustained_net <= 0.0 or sustained_rise < self.config.min_progress_rate_f_per_hr
+                    )
+                    transient_ramp_deficit = (not permanent_shortfall) and net_btu <= 0.0
+                    if permanent_shortfall or transient_ramp_deficit:
                         alt_emitters = [
                             e
                             for e in self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
@@ -288,6 +317,7 @@ class DualFuelCoordinator:
                                 emitters=alt_emitters,
                                 snapshot=snapshot,
                                 hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                                use_max_ramp=True,
                             )
                             alt_net = alt_cap - q_loss
                             alt_rise = (
@@ -295,17 +325,23 @@ class DualFuelCoordinator:
                                 if space.thermal_capacitance_btu_per_f > 0
                                 else float("inf")
                             )
-                            if alt_net > 0.0 and alt_rise >= self.config.min_progress_rate_f_per_hr:
+                            if (
+                                permanent_shortfall
+                                and alt_net > 0.0
+                                and alt_rise >= self.config.min_progress_rate_f_per_hr
+                            ):
                                 selected_emitters = alt_emitters
                                 alt_cost, alt_eff = ranked_by_id.get(alt_emitters[0].id, (best_cost, best_eff))
                                 space_costs[space.id] = round(alt_cost, 2)
                                 space_cops[space.id] = round(alt_eff, 2)
                                 explanations.append(
                                     f"Space '{space.name}' capacity shortfall on primary source "
-                                    f"({primary_cap:.0f} BTU/hr vs {q_loss:.0f} BTU/hr load, "
-                                    f"{rise_rate:.2f}°F/hr): switched to higher-capacity alternative."
+                                    f"({sustained_cap:.0f} BTU/hr vs {q_loss:.0f} BTU/hr load, "
+                                    f"{sustained_rise:.2f}°F/hr): switched to higher-capacity alternative."
                                 )
                             else:
+                                # Keep primary source active (allowing demand-ramp boilers to ramp!)
+                                # while supplementing with alternative heating sources.
                                 selected_emitters = list(selected_emitters) + alt_emitters
                                 explanations.append(
                                     f"Space '{space.name}' capacity shortfall ({primary_cap:.0f} BTU/hr vs "
@@ -357,6 +393,7 @@ class DualFuelCoordinator:
                 space_cops=space_cops,
                 explanations=explanations,
                 load_fraction=space_hp_load_fractions.get(secondary.id),
+                odu_load_fractions=odu_load_fractions,
             )
 
         # 5. Multi-Split ODU Mode Conflict Arbitration
@@ -495,7 +532,7 @@ class DualFuelCoordinator:
                     outdoor_temp_f=snapshot.outdoor_temp,
                     room_temps_by_zone=room_temps_by_zone or None,
                     call_minutes=call_mins,
-                    load_btu=active_load_btu if is_active and active_load_btu > 0 else None,
+                    load_btu=active_load_btu if is_active else None,
                 )
 
                 producer_directives[producer.id] = ProducerDirective(
@@ -513,8 +550,20 @@ class DualFuelCoordinator:
             else:
                 # Atmospheric Boiler / Steam Boiler / Furnace producer
                 active_zones = [zone_id for b_id, zone_id in approved_boiler_zones if b_id == producer.id]
-                is_active = len(active_zones) > 0
-                eff = getattr(producer, "rated_afue", 0.80)
+                active_load_btu = 0.0
+                has_active_emitter = False
+                for s in self.topology.get_spaces_for_producer(producer.id):
+                    s_dir = space_directives.get(s.id)
+                    if not s_dir or s_dir.hvac_mode == HvacMode.OFF:
+                        continue
+                    if any(e.producer_id == producer.id and e.id in s_dir.active_delivery_unit_ids for e in s.emitters):
+                        has_active_emitter = True
+                        active_load_btu += space_required_rates.get(s.id, 0.0)
+                is_active = len(active_zones) > 0 or has_active_emitter
+                if hasattr(producer, "efficiency_at"):
+                    eff = producer.efficiency_at(load_btu=active_load_btu if is_active else None)
+                else:
+                    eff = getattr(producer, "rated_afue", 0.80)
                 producer_directives[producer.id] = ProducerDirective(
                     producer_id=producer.id,
                     operational_mode=HvacMode.HEAT if is_active else HvacMode.OFF,
@@ -564,6 +613,27 @@ class DualFuelCoordinator:
             if total_weight > 0:
                 crossover_temp = sum(x * w for x, w in chosen) / total_weight
 
+        # Recompute diagnostic ODU load fractions strictly from spaces actually dispatched to HPs
+        dispatched_hp_spaces = [
+            s
+            for s in heating_spaces
+            if s.id in space_directives
+            and space_directives[s.id].hvac_mode == HvacMode.HEAT
+            and any(
+                isinstance(e, MiniSplitHead) and e.id in space_directives[s.id].active_delivery_unit_ids
+                for e in s.emitters
+            )
+        ]
+        diagnostic_odu_load_fractions = self._compute_odu_load_fractions(
+            heating_spaces=dispatched_hp_spaces,
+            actively_calling_heat_ids=actively_calling_heat_ids,
+            space_required_rates=space_required_rates,
+            outdoor_temp_f=snapshot.outdoor_temp,
+            active_emitter_ids_by_space={
+                s_id: set(s_dir.active_delivery_unit_ids) for s_id, s_dir in space_directives.items()
+            },
+        )
+
         diagnostics = Diagnostics(
             economic_crossover_temp=round(crossover_temp, 1),
             system_phase=system_phase,
@@ -572,6 +642,7 @@ class DualFuelCoordinator:
             space_cops=space_cops,
             space_crossover_temps=space_crossover_temps,
             space_hp_load_fractions=space_hp_load_fractions,
+            odu_load_fractions=diagnostic_odu_load_fractions,
             boiler_supply_temps=boiler_supply_temps,
             boiler_return_temps=boiler_return_temps,
             boiler_efficiencies=boiler_efficiencies,
@@ -704,14 +775,93 @@ class DualFuelCoordinator:
 
         return canonical_emitters, room_temps_by_zone
 
+    def _compute_odu_load_fractions(
+        self,
+        heating_spaces: list[Space],
+        actively_calling_heat_ids: set[str],
+        space_required_rates: dict[str, float],
+        outdoor_temp_f: float,
+        active_emitter_ids_by_space: dict[str, set[str]] | None = None,
+    ) -> dict[str, float]:
+        """
+        Computes per-ODU compressor load fraction (0.0 to 1.0) independently for each
+        within-envelope inverter heat pump ODU:
+        - Uses actively calling spaces on THAT ODU when any exist, otherwise all heating
+          (plateau/deadband) spaces on THAT ODU so an active call on ODU1 never drops ODU2.
+        - Excludes locked-out ODUs and caps each indoor head's contribution at `head.nominal_btu`.
+        """
+        odu_load_fractions: dict[str, float] = {}
+        safety_band = self.config.heat_pump_min_temp_safety_band_f
+
+        for prod in self.topology.producers:
+            if not isinstance(prod, InverterHeatPumpProducer):
+                continue
+            if not prod.is_within_envelope(outdoor_temp_f, safety_band_f=safety_band):
+                continue
+            max_cap = prod.max_capacity_at(outdoor_temp_f)
+            if max_cap <= 0:
+                continue
+
+            odu_spaces: list[Space] = []
+            for space in heating_spaces:
+                allowed_ids = active_emitter_ids_by_space.get(space.id) if active_emitter_ids_by_space else None
+                has_head_on_odu = any(
+                    isinstance(e, MiniSplitHead)
+                    and e.producer_id == prod.id
+                    and (allowed_ids is None or e.id in allowed_ids)
+                    for e in space.emitters
+                )
+                if has_head_on_odu:
+                    odu_spaces.append(space)
+
+            if not odu_spaces:
+                continue
+
+            calling_on_odu = [s for s in odu_spaces if s.id in actively_calling_heat_ids]
+            peers = calling_on_odu if calling_on_odu else odu_spaces
+
+            odu_demand = 0.0
+            for space in peers:
+                allowed_ids = active_emitter_ids_by_space.get(space.id) if active_emitter_ids_by_space else None
+                viable_heads: list[MiniSplitHead] = []
+                for e in space.emitters:
+                    if not isinstance(e, MiniSplitHead):
+                        continue
+                    if allowed_ids is not None and e.id not in allowed_ids:
+                        continue
+                    head_odu = self.topology.get_producer(e.producer_id)
+                    if isinstance(head_odu, InverterHeatPumpProducer) and head_odu.is_within_envelope(
+                        outdoor_temp_f, safety_band_f=safety_band
+                    ):
+                        viable_heads.append(e)
+
+                total_head_nom = sum(max(1.0, h.nominal_btu) for h in viable_heads)
+                if total_head_nom <= 0:
+                    continue
+                req_btu = space_required_rates.get(space.id, 0.0)
+                for head in viable_heads:
+                    if head.producer_id == prod.id:
+                        share = max(1.0, head.nominal_btu) / total_head_nom
+                        head_demand = min(req_btu * share, max(0.0, head.nominal_btu))
+                        odu_demand += head_demand
+
+            odu_load_fractions[prod.id] = round(min(1.0, max(0.0, odu_demand / max_cap)), 3)
+
+        return odu_load_fractions
+
     def _emitters_capacity_btu(
         self,
         space: Space,
         emitters: list[DeliveryUnit],
         snapshot: SystemSnapshot,
         hp_cap_btu: float,
+        use_max_ramp: bool = False,
     ) -> float:
-        """Estimates instantaneous heating capacity (BTU/hr) for a selected list of emitters in `space`."""
+        """Estimates heating capacity (BTU/hr) for a selected list of emitters in `space`.
+
+        When `use_max_ramp=True`, evaluates DEMAND_RAMP modulating boilers at their sustainable
+        `demand_ramp_max_temp_f` rather than cold-start `call_minutes` supply temp.
+        """
         cond = snapshot.spaces.get(space.id)
         room_temp = cond.current_temp if cond else 68.0
         total_cap = 0.0
@@ -722,12 +872,15 @@ class DualFuelCoordinator:
             elif isinstance(emitter, HydronicEmitter):
                 prod = self.topology.get_producer(emitter.producer_id)
                 if isinstance(prod, ModulatingBoilerProducer):
-                    call_mins = float(snapshot.boiler_call_minutes.get(prod.id, 0.0))
-                    t_sup = prod.estimate_supply_temperature(
-                        active_emitters=[emitter],
-                        outdoor_temp_f=snapshot.outdoor_temp,
-                        call_minutes=call_mins,
-                    )
+                    if use_max_ramp and prod.effective_reset_mode == BoilerResetMode.DEMAND_RAMP:
+                        t_sup = prod.demand_ramp_max_temp_f
+                    else:
+                        call_mins = float(snapshot.boiler_call_minutes.get(prod.id, 0.0))
+                        t_sup = prod.estimate_supply_temperature(
+                            active_emitters=[emitter],
+                            outdoor_temp_f=snapshot.outdoor_temp,
+                            call_minutes=call_mins,
+                        )
                     q_out, _ = emitter.estimate_output_and_delta_t(t_sup, room_temp_f=room_temp)
                     if prod.nominal_btu > 0:
                         q_out = min(q_out, prod.nominal_btu * prod.rated_afue)
@@ -764,6 +917,7 @@ class DualFuelCoordinator:
         snapshot: SystemSnapshot,
         space_required_rates: dict[str, float],
         space_hp_load_fractions: dict[str, float],
+        odu_load_fractions: dict[str, float] | None = None,
     ) -> dict[str, dict[str, tuple[float, float]]]:
         """
         Solves multi-zone modulating boiler interdependence via top-down fixed-point pruning.
@@ -795,6 +949,9 @@ class DualFuelCoordinator:
                 continue
 
             # Precompute each eligible space's best non-boiler (e.g. heat pump) cost
+            alt_tel = dict(snapshot.telemetry)
+            if odu_load_fractions:
+                alt_tel["odu_load_fractions"] = odu_load_fractions
             alt_costs: dict[str, float] = {}
             for s in eligible:
                 best_alt = float("inf")
@@ -807,7 +964,7 @@ class DualFuelCoordinator:
                         tariffs=snapshot.tariffs,
                         topology=self.topology,
                         load_btu=space_required_rates[s.id],
-                        telemetry=snapshot.telemetry,
+                        telemetry=alt_tel,
                         part_load=True,
                         safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
                         load_fraction=space_hp_load_fractions[s.id],
@@ -877,6 +1034,7 @@ class DualFuelCoordinator:
         load_btu: float,
         load_fraction: float,
         coalition_eval: dict[str, tuple[float, float]] | None,
+        odu_load_fractions: dict[str, float] | None = None,
     ) -> list[tuple[DeliveryUnit, float, float]]:
         """Ranks space emitters using load-interpolated HP COP and joint coalition boiler economics."""
         cond = snapshot.spaces.get(space.id)
@@ -890,6 +1048,8 @@ class DualFuelCoordinator:
                 cost, eff = coalition_eval[emitter.producer_id]
             else:
                 tel = dict(snapshot.telemetry)
+                if odu_load_fractions:
+                    tel["odu_load_fractions"] = odu_load_fractions
                 if isinstance(emitter, HydronicEmitter) and cond is not None:
                     tel["room_temps_by_zone"] = {emitter.zone_id: cond.current_temp}
                 cost, eff = self.economics.evaluate_delivery_unit_cost(
@@ -920,6 +1080,7 @@ class DualFuelCoordinator:
         space_cops: dict[str, float],
         explanations: list[str],
         load_fraction: float | None = None,
+        odu_load_fractions: dict[str, float] | None = None,
     ) -> None:
         """
         Decide and apply alternative heating emitter fallback for a secondary space
@@ -946,13 +1107,16 @@ class DualFuelCoordinator:
             return
 
         load_btu = secondary.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
+        fallback_tel = dict(snapshot.telemetry)
+        if odu_load_fractions:
+            fallback_tel["odu_load_fractions"] = odu_load_fractions
         ranked = self.economics.rank_space_emitters_by_cost(
             space=secondary,
             outdoor_temp_f=snapshot.outdoor_temp,
             tariffs=snapshot.tariffs,
             topology=self.topology,
             load_btu=load_btu,
-            telemetry=snapshot.telemetry,
+            telemetry=fallback_tel,
             part_load=True,
             safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
             load_fraction=load_fraction,
@@ -967,7 +1131,8 @@ class DualFuelCoordinator:
         if viable_alts:
             best_unit, best_cost, best_eff = viable_alts[0]
             winning_type = type(best_unit)
-            all_of_type = [e for e in secondary.emitters if isinstance(e, winning_type)]
+            viable_ids = {u.id for u, _, _ in viable_alts}
+            all_of_type = [e for e in secondary.emitters if isinstance(e, winning_type) and e.id in viable_ids]
             candidate_emitters[secondary.id] = [e.id for e in all_of_type]
             candidate_space_modes[secondary.id] = HvacMode.HEAT
             space_costs[secondary.id] = round(best_cost, 2)

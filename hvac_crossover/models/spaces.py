@@ -92,7 +92,7 @@ class Space:
     ceiling_height_ft: float = 9.0
     envelope_score: float = 5.0  # 1 (uninsulated) to 10 (Passive House)
     thermal_mass: int = 3  # 1 (very low) to 5 (very high)
-    load_factor: float = 1.0  # Effective heat-loss multiplier (e.g. >1.0 for stack effect / open stairwell)
+    load_factor: float = 1.0  # Heat-loss & coupled-mass multiplier (>1.0 for stack effect / stairwell)
 
     # Arbitration & Priority
     priority: int = 5  # Higher values win ODU mode conflicts
@@ -122,8 +122,9 @@ class Space:
     def thermal_capacitance_btu_per_f(self) -> float:
         """
         Combined thermal storage mass (enclosed air + walls/framing/flooring)
-        derived from the 1-5 thermal_mass rating. Used to calculate required BTUs
-        for setback recovery pull-up.
+        derived from the 1-5 thermal_mass rating, scaled by `load_factor` to account
+        for thermally coupled stairwell/hallway structure. Used to calculate required
+        BTUs for setback recovery pull-up and capacity-shortfall rise rate.
         """
         # Air mass: ~0.018 BTU/cuft-°F
         air_mass = self.volume_cuft * 0.018
@@ -131,11 +132,13 @@ class Space:
             1: 6.0,
             2: 10.0,
             3: 14.0,
-            4: 18.0,
-            5: 24.0,
+            4: 28.0,
+            5: 48.0,
         }
         clamped = max(1, min(5, int(self.thermal_mass)))
-        return air_mass * mass_multipliers[clamped]
+        # Scale capacitance upward for thermally coupled stairwell/hallway mass (load_factor > 1.0),
+        # without shrinking a sheltered interior room's own structural thermal mass below 1.0x.
+        return air_mass * mass_multipliers[clamped] * max(1.0, float(self.load_factor))
 
     def estimated_heat_loss_btu_per_hr(
         self,
@@ -146,19 +149,16 @@ class Space:
         """
         Calculates instantaneous net mechanical heating load (BTU/hr).
 
-        When include_internal_gains is True (default), subtracts a conservative
-        baseline internal heat-gain floor (1.0 BTU/(hr-sqft)) for appliances,
-        lighting, and occupants, shifting the effective balance point below
-        indoor temperature.
+        `load_factor` scales gross envelope/infiltration heat loss (e.g. stack effect
+        and open stairwells) before subtracting baseline internal heat gains
+        (1.0 BTU/(hr-sqft) for appliances, lighting, and occupants).
         """
         delta_t = max(0.0, indoor_temp_f - outdoor_temp_f)
-        gross_loss = self.ua_factor * delta_t
+        gross_loss = self.ua_factor * delta_t * max(0.0, float(self.load_factor))
         if include_internal_gains:
             internal_gains = self.floor_area_sqft * DEFAULT_INTERNAL_GAIN_BTU_PER_HR_SQFT
-            base_loss = max(0.0, gross_loss - internal_gains)
-        else:
-            base_loss = gross_loss
-        return base_loss * max(0.0, float(self.load_factor))
+            return max(0.0, gross_loss - internal_gains)
+        return gross_loss
 
 
 @dataclass(frozen=True)

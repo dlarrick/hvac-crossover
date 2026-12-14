@@ -101,7 +101,43 @@ class TestRecoveryEngine(unittest.TestCase):
         air_mass = 1000.0 * 0.018  # 18.0 BTU/°F
         self.assertAlmostEqual(s_uninsulated.thermal_capacitance_btu_per_f, air_mass * 6.0, places=2)
         self.assertAlmostEqual(s_mid.thermal_capacitance_btu_per_f, air_mass * 14.0, places=2)
-        self.assertAlmostEqual(s_passive.thermal_capacitance_btu_per_f, air_mass * 24.0, places=2)
+        self.assertAlmostEqual(s_passive.thermal_capacitance_btu_per_f, air_mass * 48.0, places=2)
+
+        # Verify m=4 (plaster/hardwood) and load_factor scaling of both gross heat loss and capacitance
+        s_victorian_1f = Space(
+            id="f1",
+            name="First Floor",
+            floor_area_sqft=900.0,
+            ceiling_height_ft=9.0,
+            envelope_score=5.0,
+            thermal_mass=5,
+            load_factor=1.35,
+        )
+        # Capacitance scales with load_factor: 900 * 9 * 0.018 * 48 * 1.35 = 9447.84 BTU/°F
+        self.assertAlmostEqual(s_victorian_1f.thermal_capacitance_btu_per_f, 9447.84, places=1)
+        # load_factor scales gross_loss BEFORE internal gains (NOT internal_gains)
+        # gross = 900 * 0.26 * 14 = 3276; scaled = 4422.6; minus 900 internal gains = 3522.6
+        self.assertAlmostEqual(
+            s_victorian_1f.estimated_heat_loss_btu_per_hr(68.0, 54.0),
+            3522.6,
+            places=1,
+        )
+        s_m4 = Space(id="m4", name="M4", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=4)
+        self.assertAlmostEqual(s_m4.thermal_capacitance_btu_per_f, air_mass * 28.0, places=2)
+
+        # load_factor < 1.0 reduces gross heat loss but never shrinks physical thermal capacitance below 1.0x
+        s_low_lf = Space(
+            id="low_lf",
+            name="Low LF",
+            floor_area_sqft=100.0,
+            ceiling_height_ft=10.0,
+            envelope_score=5.0,
+            thermal_mass=3,
+            load_factor=0.5,
+        )
+        self.assertAlmostEqual(s_low_lf.thermal_capacitance_btu_per_f, air_mass * 14.0, places=2)
+        # gross = 26 * 20 = 520; * 0.5 = 260; minus 100 internal gains = 160
+        self.assertAlmostEqual(s_low_lf.estimated_heat_loss_btu_per_hr(68.0, 48.0), 160.0, places=2)
 
 
 if __name__ == "__main__":
