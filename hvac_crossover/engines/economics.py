@@ -31,7 +31,7 @@ class EconomicsEngine:
             telemetry.get("solar_export_watts", 0.0) if telemetry else 0.0,
             rate_override=telemetry.get("elec_rate_override") if telemetry else None,
         )
-        if isinstance(boiler, ModulatingBoilerProducer):
+        if hasattr(boiler, "efficiency_at"):
             boiler_eff = boiler.efficiency_at(load_btu=load_btu)
         else:
             boiler_eff = getattr(boiler, "rated_afue", 0.81)
@@ -112,61 +112,154 @@ class EconomicsEngine:
         if not hp_emitters or not fuel_emitters:
             return None
 
+        target_odu_ids = {e.producer_id for e in hp_emitters}
+        eval_spaces = list(topology.spaces)
+        if all(s.id != space.id for s in eval_spaces):
+            eval_spaces.append(space)
+
         def cost_diff(temp_f: float) -> float | None:
             load_btu = space.estimated_heat_loss_btu_per_hr(indoor_temp_f, temp_f)
+
+            hp_tel = dict(telemetry) if telemetry else {}
+            hp_tel.pop("odu_load_fractions", None)
+            if part_load:
+                # Build symmetric per-ODU plateau load fractions across all spaces sharing
+                # each multi-head ODU so mild-weather low-load inverter cycling matches fossil
+                # duty-cycle losses without artificially starving a small room solo on a large ODU.
+                odu_loads_btu: dict[str, float] = {oid: 0.0 for oid in target_odu_ids}
+                for sp in eval_spaces:
+                    sp_hps = [
+                        em
+                        for em in sp.emitters
+                        if isinstance(topology.get_producer(em.producer_id), InverterHeatPumpProducer)
+                    ]
+                    if not sp_hps or not any(em.producer_id in target_odu_ids for em in sp_hps):
+                        continue
+                    sp_load = sp.estimated_heat_loss_btu_per_hr(indoor_temp_f, temp_f)
+                    tot_nom = sum(max(1.0, getattr(em, "nominal_btu", 12000.0)) for em in sp_hps)
+                    for em in sp_hps:
+                        if em.producer_id not in target_odu_ids:
+                            continue
+                        head_nom = max(1.0, getattr(em, "nominal_btu", 12000.0))
+                        head_load = min(sp_load * (head_nom / tot_nom), head_nom)
+                        odu_loads_btu[em.producer_id] += head_load
+
+                hp_odu_lfs: dict[str, float] = {}
+                for oid, total_odu_load in odu_loads_btu.items():
+                    prod = topology.get_producer(oid)
+                    if isinstance(prod, InverterHeatPumpProducer):
+                        # Flat-extrapolate capacity below min_operational_temp_f to match COP flat-extrapolation
+                        odu_cap = prod.max_capacity_at(max(temp_f, prod.min_operational_temp_f))
+                        if odu_cap > 0:
+                            hp_odu_lfs[oid] = min(1.0, total_odu_load / odu_cap)
+                if hp_odu_lfs:
+                    hp_tel["odu_load_fractions"] = hp_odu_lfs
+            hp_lf = 0.35 if part_load else 1.0
+            eval_load_btu = load_btu if part_load else None
+
             hp_cost = min(
                 self.evaluate_delivery_unit_cost(
                     delivery_unit=e,
                     outdoor_temp_f=temp_f,
                     tariffs=tariffs,
                     topology=topology,
-                    load_btu=load_btu,
-                    telemetry=telemetry,
+                    load_btu=eval_load_btu,
+                    telemetry=hp_tel,
                     part_load=part_load,
                     safety_band_f=-1000.0,
+                    load_fraction=hp_lf,
                 )[0]
                 for e in hp_emitters
             )
-            fuel_cost = min(
-                self.evaluate_delivery_unit_cost(
-                    delivery_unit=e,
-                    outdoor_temp_f=temp_f,
-                    tariffs=tariffs,
-                    topology=topology,
-                    load_btu=load_btu,
-                    telemetry=telemetry,
-                    part_load=part_load,
-                )[0]
-                for e in fuel_emitters
-            )
+
+            fuel_costs: list[float] = []
+            for e in fuel_emitters:
+                f_tel = dict(telemetry) if telemetry else {}
+                if isinstance(e, HydronicEmitter):
+                    existing_rt = f_tel.get("room_temps_by_zone")
+                    rt_map = dict(existing_rt) if isinstance(existing_rt, dict) else {}
+                    rt_map.setdefault(e.zone_id, indoor_temp_f)
+                    f_tel["room_temps_by_zone"] = rt_map
+                fuel_costs.append(
+                    self.evaluate_delivery_unit_cost(
+                        delivery_unit=e,
+                        outdoor_temp_f=temp_f,
+                        tariffs=tariffs,
+                        topology=topology,
+                        load_btu=eval_load_btu,
+                        telemetry=f_tel,
+                        part_load=part_load,
+                    )[0]
+                )
+            fuel_cost = min(fuel_costs)
             if hp_cost == float("inf") or fuel_cost == float("inf"):
                 return None
             return hp_cost - fuel_cost
 
         low, high = temp_bounds
-        diff_low = cost_diff(low)
-        diff_high = cost_diff(high)
-        if diff_low is None or diff_high is None:
+        hp_min_ops = [
+            prod.min_operational_temp_f
+            for e in hp_emitters
+            if isinstance((prod := topology.get_producer(e.producer_id)), InverterHeatPumpProducer)
+        ]
+        scan_low = max(low, min(hp_min_ops)) if hp_min_ops else low
+        if scan_low > high:
+            scan_low = low
+
+        diff_scan_low = cost_diff(scan_low)
+        if diff_scan_low is None:
             return None
 
-        if diff_low <= 0.0:
-            return low  # Heat pump is cheaper across the entire range
-        if diff_high >= 0.0:
-            return high  # Fuel emitter is cheaper across the entire range
+        if diff_scan_low <= 0.0:
+            # Heat pump already wins at its coldest operational temp; check below scan_low if applicable.
+            if scan_low <= low:
+                return low
+            diff_low = cost_diff(low)
+            if diff_low is None:
+                return None
+            if diff_low <= 0.0:
+                return low  # Heat pump is cheaper across the entire range
+            bracket_low, bracket_high = low, scan_low
+        else:
+            # Coarse bracket scan across [scan_low, high] for the cold-to-mild sign transition
+            # (cost_diff > 0 -> <= 0) so non-monotonic low-load curves cannot falsely abort to `high`.
+            span = high - scan_low
+            steps = max(16, int(span / 2.5)) if span > 0 else 1
+            sample_temps: list[float] = [scan_low + (span * i / steps) for i in range(1, steps)]
+            if scan_low < 47.0 < high:
+                sample_temps.append(47.0)
+            sample_temps = sorted(set(sample_temps))
+            sample_temps.append(high)
 
+            bracket_low = scan_low
+            bracket_high_opt: float | None = None
+            for sample_t in sample_temps:
+                d = cost_diff(sample_t)
+                if d is None:
+                    return None
+                if d <= 0.0:
+                    bracket_high_opt = sample_t
+                    break
+                bracket_low = sample_t
+
+            if bracket_high_opt is None:
+                return high  # Fuel emitter is cheaper across the entire operational range
+            bracket_high = bracket_high_opt
+
+        lo, hi = bracket_low, bracket_high
         for _ in range(50):
-            mid = (low + high) / 2.0
+            mid = (lo + hi) / 2.0
             diff_mid = cost_diff(mid)
             if diff_mid is None:
                 return None
             if abs(diff_mid) < 0.01:
                 return round(mid, 1)
             if diff_mid > 0.0:
-                low = mid
+                lo = mid
             else:
-                high = mid
+                hi = mid
 
-        return round((low + high) / 2.0, 1)
+        return round((lo + hi) / 2.0, 1)
 
     def evaluate_delivery_unit_cost(
         self,
@@ -189,10 +282,17 @@ class EconomicsEngine:
             if not producer.is_within_envelope(outdoor_temp_f, safety_band_f=safety_band_f):
                 return float("inf"), 0.0
 
+            odu_lf: float | None = None
+            if telemetry:
+                raw_odu_lfs = telemetry.get("odu_load_fractions")
+                if isinstance(raw_odu_lfs, dict) and producer.id in raw_odu_lfs:
+                    odu_lf = float(raw_odu_lfs[producer.id])
+
             base_cop = producer.cop_at_load(
                 outdoor_temp_f,
                 load_fraction=load_fraction,
                 part_load=part_load,
+                odu_load_fraction=odu_lf,
             )
             if isinstance(delivery_unit, MiniSplitHead):
                 eff_cop = delivery_unit.effective_cop(base_cop, outdoor_temp_f)
@@ -234,7 +334,10 @@ class EconomicsEngine:
             return cost_mmbtu, eff
 
         else:
-            eff = getattr(producer, "rated_afue", 0.81)
+            if hasattr(producer, "efficiency_at"):
+                eff = producer.efficiency_at(load_btu=load_btu)
+            else:
+                eff = getattr(producer, "rated_afue", 0.81)
             if hasattr(producer, "delivered_cost_per_mmbtu"):
                 cost_mmbtu = producer.delivered_cost_per_mmbtu(
                     outdoor_temp_f=outdoor_temp_f,

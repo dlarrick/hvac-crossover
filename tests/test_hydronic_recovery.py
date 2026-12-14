@@ -344,9 +344,9 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         topo = SystemTopology(producers=[self.odu1, self.odu2, self.boiler], spaces=[z2_space, z3_space])
         coord = DualFuelCoordinator(topo)
 
-        # Solo call on s2 at 31°F (mild 1.5°F deficit): boiler short-cycles -> HP wins
+        # Solo call on s2 at 32.5°F (mild 1.5°F deficit): boiler short-cycles -> HP wins
         solo_plan = coord.evaluate_conditions(
-            outdoor_temp=31.0,
+            outdoor_temp=32.5,
             tariffs=self.tariffs,
             spaces={
                 "s2": {"current": 66.5, "heat_to": 68.0},
@@ -355,9 +355,9 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         )
         self.assertEqual(solo_plan.space_directives["s2"].active_delivery_unit_ids, ["h2"])
 
-        # Both s2 and s3 calling simultaneously at 31°F: coalition clears min-fire -> BOTH tip to boiler!
+        # Both s2 and s3 calling simultaneously at 32.5°F: coalition clears min-fire -> BOTH tip to boiler!
         joint_plan = coord.evaluate_conditions(
-            outdoor_temp=31.0,
+            outdoor_temp=32.5,
             tariffs=self.tariffs,
             spaces={
                 "s2": {"current": 66.5, "heat_to": 68.0},
@@ -632,6 +632,427 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         self.assertFalse(
             any("switched to higher-capacity alternative" in e for e in plan_satisfied.diagnostics.explanations)
         )
+
+    def test_symmetric_low_load_short_cycling_and_mild_weather_guardrail(self):
+        # 1. Inverter HP low-load short-cycling derate below min_modulation_ratio (0.20)
+        cop_sweet = self.odu1.cop_at_load(52.0, load_fraction=0.25, odu_load_fraction=0.25)
+        cop_cycling = self.odu1.cop_at_load(52.0, load_fraction=0.08, odu_load_fraction=0.06)
+        self.assertAlmostEqual(cop_sweet, 4.00, places=2)
+        self.assertLess(cop_cycling, cop_sweet)
+        self.assertGreater(cop_cycling, 2.75)
+
+        # Whole-ODU load above min_modulation prevents false cycling penalty on a small head
+        cop_shared_odu = self.odu1.cop_at_load(52.0, load_fraction=0.10, odu_load_fraction=0.28)
+        self.assertAlmostEqual(cop_shared_odu, cop_sweet, places=2)
+
+        # 2. Boiler symmetric low hourly duty-cycle cyclic loss when hourly load << output
+        z1 = _first_floor_emitter()
+        st_steady = self.boiler.estimate_hydronic_state([z1], room_temps_by_zone={"z1": 68.0}, load_btu=18000.0)
+        st_mild = self.boiler.estimate_hydronic_state([z1], room_temps_by_zone={"z1": 68.0}, load_btu=2000.0)
+        self.assertTrue(st_mild.short_cycling)
+        self.assertLess(st_mild.efficiency, st_steady.efficiency)
+
+        # 3. Mild-weather guardrail: at 46°F, 52°F, and 60°F, heat pumps MUST beat boiler
+        #    (symmetric boiler duty-cycle loss prevents mild afternoons from flipping to gas)
+        for mild_temp in (46.0, 52.0, 60.0):
+            plan = self.coordinator.evaluate_conditions(
+                outdoor_temp=mild_temp,
+                tariffs=self.tariffs,
+                spaces={"first_floor": {"current": 67.6, "heat_to": 68.0}},
+            )
+            self.assertEqual(
+                plan.space_directives["first_floor"].active_delivery_unit_ids,
+                ["f1_primary", "f1_cassette"],
+                f"Expected heat pump dispatch at mild outdoor temp {mild_temp}°F",
+            )
+            self.assertIn("odu1", plan.diagnostics.odu_load_fractions)
+            self.assertLess(plan.diagnostics.odu_load_fractions["odu1"], 0.25)
+
+    def test_h1_zero_load_duty_cycle_penalty_and_deadband_mild_weather(self):
+        # load_btu == 0.0 must still apply boiler duty-cycle penalty (not silently skip it)
+        z1 = _first_floor_emitter()
+        st_steady = self.boiler.estimate_hydronic_state([z1], room_temps_by_zone={"z1": 68.0}, load_btu=18000.0)
+        st_zero = self.boiler.estimate_hydronic_state([z1], room_temps_by_zone={"z1": 68.0}, load_btu=0.0)
+        self.assertTrue(st_zero.short_cycling)
+        self.assertLess(st_zero.efficiency, st_steady.efficiency)
+
+        # At 66°F outdoor deadband (q_loss == 0 for every room), ALL 4 rooms must stay on HP
+        plan = self.coordinator.evaluate_conditions(
+            outdoor_temp=66.0,
+            tariffs=self.tariffs,
+            spaces={
+                "first_floor": {"current": 68.0, "heat_to": 68.0},
+                "primary_br": {"current": 68.0, "heat_to": 68.0},
+                "guest_room": {"current": 68.0, "heat_to": 68.0},
+                "loft": {"current": 68.0, "heat_to": 68.0},
+            },
+        )
+        self.assertEqual(plan.producer_directives["alta150"].active_zones, [])
+        for sid in ("first_floor", "primary_br", "guest_room", "loft"):
+            self.assertFalse(
+                any("bb" in eid or "hydronic" in eid for eid in plan.space_directives[sid].active_delivery_unit_ids),
+                f"Space {sid} unexpectedly flipped to boiler at 66°F deadband",
+            )
+
+    def test_h2_cop_at_load_continuity_and_edge_cases(self):
+        # Continuous across high_lf = 0.350 -> 0.351 when odu_load_fraction = 0.10 (no upward cliff)
+        cop_350 = self.odu1.cop_at_load(47.0, load_fraction=0.350, odu_load_fraction=0.10)
+        cop_351 = self.odu1.cop_at_load(47.0, load_fraction=0.351, odu_load_fraction=0.10)
+        self.assertLessEqual(cop_351, cop_350)
+        self.assertAlmostEqual(cop_350, cop_351, places=2)
+
+        # Custom min_modulation_ratio > 0.35 still applies cycling penalty inside (0.35, min_mod)
+        high_min_odu = InverterHeatPumpProducer(
+            id="high_min",
+            name="High Min Mod",
+            nominal_btu=30000.0,
+            cop_curve_full_load={47.0: 3.0},
+            cop_curve_part_load={47.0: 4.0},
+            min_modulation_ratio=0.50,
+            cycling_degradation_factor=0.30,
+        )
+        cop_50 = high_min_odu.cop_at_load(47.0, load_fraction=0.50, odu_load_fraction=0.50)
+        cop_40 = high_min_odu.cop_at_load(47.0, load_fraction=0.40, odu_load_fraction=0.40)
+        # Without cycling penalty, cop_40 (closer to part-load) would be higher than cop_50;
+        # with cycling penalty at 0.40/0.50 = 0.80 PLR, cycling derate reduces it below pure blended COP.
+        blended_40 = 4.0 - ((0.40 - 0.35) / 0.50) * (4.0 - 3.0)
+        self.assertLess(cop_40, blended_40)
+        self.assertGreater(cop_50, 0.0)
+
+        # Empty COP curve returns 0.0 (never 1.0)
+        empty_odu = InverterHeatPumpProducer(id="empty", name="Empty", nominal_btu=24000.0)
+        self.assertEqual(empty_odu.cop_at_load(47.0, load_fraction=0.05, odu_load_fraction=0.05), 0.0)
+
+        # Sub-1.0 base_cop is preserved (never inflated to 1.0), and negative load_fraction is clamped to 0.0
+        sub1_odu = InverterHeatPumpProducer(
+            id="sub1",
+            name="Sub1",
+            nominal_btu=24000.0,
+            cop_curve_full_load={-20.0: 0.85},
+            cop_curve_part_load={-20.0: 0.85},
+        )
+        cop_sub1 = sub1_odu.cop_at_load(-20.0, load_fraction=-0.5, odu_load_fraction=-0.5)
+        self.assertLessEqual(cop_sub1, 0.85)
+        self.assertGreater(cop_sub1, 0.0)
+        self.assertAlmostEqual(
+            cop_sub1,
+            sub1_odu.cop_at_load(-20.0, load_fraction=0.0, odu_load_fraction=0.0),
+            places=6,
+        )
+
+    def test_h3_high_mass_demand_ramp_boiler_no_false_shortfall_deadlock(self):
+        # First Floor at m=5, load_factor=1.35 (~9,973 BTU/°F capacitance):
+        # At 15°F and 20°F with call_minutes=0 (135°F cold-start), boiler's max-ramped 180°F
+        # capacity easily clears min_progress_rate, so coordinator MUST NOT falsely switch to HP!
+        heavy_f1 = Space(
+            id="first_floor",
+            name="First Floor",
+            floor_area_sqft=900.0,
+            ceiling_height_ft=9.5,
+            envelope_score=4.0,
+            thermal_mass=5,
+            load_factor=1.35,
+            priority=8,
+            emitters=[
+                MiniSplitHead(id="f1_primary", producer_id="odu1", nominal_btu=15000.0),
+                MiniSplitHead(id="f1_cassette", producer_id="odu2", nominal_btu=12000.0),
+                _first_floor_emitter(),
+            ],
+        )
+        topo = SystemTopology(producers=[self.odu1, self.odu2, self.boiler], spaces=[heavy_f1])
+        coord = DualFuelCoordinator(topo)
+
+        # At 20°F and 25°F cold-start (rise@135 is +0.10/+0.30°F/hr < 0.5, net@135 > 0,
+        # rise@180 >= 1.6°F/hr): coordinator runs boiler solo (NO false shortfall switch to HP!).
+        for cold_temp in (20.0, 25.0):
+            plan = coord.evaluate_conditions(
+                outdoor_temp=cold_temp,
+                tariffs=self.tariffs,
+                spaces={"first_floor": {"current": 64.0, "heat_to": 68.0}},
+                boiler_call_minutes={"alta150": 0.0},
+            )
+            f1_dir = plan.space_directives["first_floor"]
+            self.assertEqual(
+                f1_dir.active_delivery_unit_ids,
+                ["f1_hydronic"],
+                f"High-mass First Floor at {cold_temp}°F cold-start should stay on boiler solo",
+            )
+            self.assertFalse(f1_dir.supplemental_active)
+
+        # At 15°F and 0°F cold-start (135°F output < q_loss -> transient negative net):
+        # coordinator supplements with HP while KEEPING boiler active so it can ramp!
+        for deep_cold in (15.0, 0.0):
+            plan_cold = coord.evaluate_conditions(
+                outdoor_temp=deep_cold,
+                tariffs=self.tariffs,
+                spaces={"first_floor": {"current": 64.0, "heat_to": 68.0}},
+                boiler_call_minutes={"alta150": 0.0},
+            )
+            f1_cold = plan_cold.space_directives["first_floor"]
+            self.assertIn("f1_hydronic", f1_cold.active_delivery_unit_ids)
+            self.assertTrue(f1_cold.supplemental_active)
+
+        # Once boiler has ramped 10 minutes at 15°F (140°F supply -> net > 0),
+        # supplementation disengages and boiler runs solo!
+        plan_ramped = coord.evaluate_conditions(
+            outdoor_temp=15.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 64.0, "heat_to": 68.0}},
+            boiler_call_minutes={"alta150": 10.0},
+        )
+        self.assertEqual(plan_ramped.space_directives["first_floor"].active_delivery_unit_ids, ["f1_hydronic"])
+        self.assertFalse(plan_ramped.space_directives["first_floor"].supplemental_active)
+
+    def test_h4_legacy_hydronic_emitter_mild_weather_and_compound_floor(self):
+        # Legacy HydronicEmitter (no physical elements) must also apply duty-cycle penalty
+        # and stay on HP during mild weather (60°F, 65°F) at $0.25/$1.88.
+        legacy_em = HydronicEmitter(
+            id="leg_bb",
+            producer_id="alta150",
+            zone_id="z_leg",
+            emitter_type=EmitterType.FIN_TUBE_BASEBOARD,
+            design_gpm=3.5,
+        )
+        st_zero = self.boiler.estimate_hydronic_state([legacy_em], outdoor_temp_f=65.0, load_btu=0.0)
+        st_high = self.boiler.estimate_hydronic_state([legacy_em], outdoor_temp_f=30.0, load_btu=20000.0)
+        self.assertTrue(st_zero.short_cycling)
+        self.assertLess(st_zero.efficiency, st_high.efficiency)
+        self.assertGreaterEqual(st_zero.efficiency, 0.55)
+
+        legacy_space = Space(
+            id="leg_room",
+            name="Legacy Room",
+            floor_area_sqft=400.0,
+            envelope_score=4.0,
+            thermal_mass=3,
+            emitters=[
+                MiniSplitHead(id="leg_hp", producer_id="odu1", nominal_btu=12000.0),
+                legacy_em,
+            ],
+        )
+        coord = DualFuelCoordinator(SystemTopology(producers=[self.odu1, self.boiler], spaces=[legacy_space]))
+        for mild_temp in (60.0, 65.0):
+            plan = coord.evaluate_conditions(
+                outdoor_temp=mild_temp,
+                tariffs=self.tariffs,
+                spaces={"leg_room": {"current": 67.6, "heat_to": 68.0}},
+            )
+            self.assertEqual(plan.space_directives["leg_room"].active_delivery_unit_ids, ["leg_hp"])
+
+        # Compound in-call burner cycling + duty-cycle standby loss on pure fin-tube floors cleanly at 0.55
+        z2 = _fintube_zone_emitter("z2_bb", "z2", gpm=3.3)
+        st_compound = self.boiler.estimate_hydronic_state([z2], room_temps_by_zone={"z2": 68.0}, load_btu=0.0)
+        self.assertTrue(st_compound.short_cycling)
+        self.assertGreaterEqual(st_compound.efficiency, 0.55)
+
+    def test_m1_m2_m3_odu_load_fractions_isolation_fallback_and_lockout(self):
+        # M2: Active call on ODU1 (primary_br) must NOT exclude ODU2 (guest_room in deadband)
+        plan_m2 = self.coordinator.evaluate_conditions(
+            outdoor_temp=52.0,
+            tariffs=self.tariffs,
+            spaces={
+                "primary_br": {"current": 67.0, "heat_to": 68.0},  # active on ODU1
+                "guest_room": {"current": 68.0, "heat_to": 68.0},  # deadband on ODU2
+            },
+        )
+        self.assertIn("odu1", plan_m2.diagnostics.odu_load_fractions)
+        self.assertIn("odu2", plan_m2.diagnostics.odu_load_fractions)
+        self.assertGreater(plan_m2.diagnostics.odu_load_fractions["odu2"], 0.0)
+
+        # M1: Shared-zone secondary fallback applies odu_load_fractions to Guest Room's fallback COP
+        # Setup: Primary BR is satisfied (70 vs 68), Guest Room calls at 30°F with tiny load on huge ODU2
+        # so boiler is preferred initially on z2, then vetoed because Primary BR is satisfied -> fallback to HP.
+        big_odu2 = InverterHeatPumpProducer(
+            id="odu2",
+            name="Big ODU2",
+            nominal_btu=48000.0,
+            cop_curve_full_load={47.0: 3.11, 17.0: 1.94, 5.0: 2.00},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.76, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0},
+            min_operational_temp_f=-13.0,
+        )
+        topo_m1 = SystemTopology(
+            producers=[self.odu1, big_odu2, self.boiler],
+            spaces=[self.primary_br, self.guest_room],
+        )
+        coord_m1 = DualFuelCoordinator(topo_m1)
+        plan_m1 = coord_m1.evaluate_conditions(
+            outdoor_temp=22.0,
+            tariffs=self.tariffs,
+            spaces={
+                "primary_br": {"current": 70.0, "heat_to": 68.0},  # satisfied -> vetoes z2
+                "guest_room": {"current": 67.5, "heat_to": 68.0},  # calls -> falls back to guest_head on big_odu2
+            },
+        )
+        self.assertEqual(plan_m1.space_directives["guest_room"].active_delivery_unit_ids, ["guest_head"])
+        raw_part_cop = big_odu2.cop_at(22.0, part_load=True)
+        # Because guest_room's load on 48k ODU2 is well below 20%, fallback effective COP must be cycling-derated
+        self.assertLess(plan_m1.diagnostics.space_cops["guest_room"], raw_part_cop)
+
+        # M3a: Locked-out ODU is excluded from odu_load_fractions and multi-ODU share
+        locked_odu = InverterHeatPumpProducer(
+            id="odu_locked",
+            name="Locked ODU",
+            nominal_btu=24000.0,
+            cop_curve_full_load={47.0: 3.0, 17.0: 2.0},
+            cop_curve_part_load={47.0: 3.8, 17.0: 2.5},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0},
+            min_operational_temp_f=15.0,  # + 5°F safety band = locked out at 10°F
+        )
+        m3_space = Space(
+            id="m3_room",
+            name="M3 Room",
+            floor_area_sqft=600.0,
+            envelope_score=4.0,
+            thermal_mass=3,
+            emitters=[
+                MiniSplitHead(id="h_ok", producer_id="odu1", nominal_btu=6000.0),
+                MiniSplitHead(id="h_locked", producer_id="odu_locked", nominal_btu=18000.0),
+            ],
+        )
+        coord_m3 = DualFuelCoordinator(SystemTopology(producers=[self.odu1, locked_odu], spaces=[m3_space]))
+        plan_m3 = coord_m3.evaluate_conditions(
+            outdoor_temp=10.0,
+            tariffs=self.tariffs,
+            spaces={"m3_room": {"current": 64.0, "heat_to": 68.0}},
+        )
+        self.assertNotIn("odu_locked", plan_m3.diagnostics.odu_load_fractions)
+        # LOW-4: Locked-out head is excluded from SpaceDirective.active_delivery_unit_ids
+        self.assertEqual(plan_m3.space_directives["m3_room"].active_delivery_unit_ids, ["h_ok"])
+        # M3b: h_ok is capped at its 6,000 BTU nominal_btu (6000 / 30000 = 0.20), never exceeding head capacity
+        self.assertLessEqual(plan_m3.diagnostics.odu_load_fractions["odu1"], 0.201)
+
+        # M3c: Post-dispatch Diagnostics.odu_load_fractions excludes boiler-dispatched spaces
+        plan_cold = self.coordinator.evaluate_conditions(
+            outdoor_temp=10.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 62.0, "heat_to": 68.0}},
+            boiler_call_minutes={"alta150": 40.0},
+        )
+        self.assertEqual(plan_cold.space_directives["first_floor"].active_delivery_unit_ids, ["f1_hydronic"])
+        self.assertEqual(plan_cold.diagnostics.odu_load_fractions, {})
+
+    def test_high1_medium1_medium2_and_low4_regressions(self):
+        from hvac_crossover.models.delivery import FurnaceRegister
+        from hvac_crossover.models.producers import ProducerProfileFactory
+
+        profiles = "hvac_crossover/profiles/producers/generic"
+        cc_hp = ProducerProfileFactory.load_from_json(
+            f"{profiles}/cold_climate_heat_pump.json", "cc_hp", nominal_btu=30000.0
+        )
+        # HIGH-1: Built-in fixed-fire fuel profiles stay on HP across mild 45-65°F weather
+        for fname, fuel_em in (
+            ("atmospheric_cast_iron_boiler_gas.json", HydronicEmitter(id="f_em", producer_id="f1")),
+            ("steam_boiler_gas.json", HydronicEmitter(id="f_em", producer_id="f1")),
+            ("furnace_gas_standard.json", FurnaceRegister(id="f_em", producer_id="f1")),
+        ):
+            fuel_prod = ProducerProfileFactory.load_from_json(f"{profiles}/{fname}", "f1")
+            sp = Space(
+                id="main",
+                name="Main",
+                floor_area_sqft=900.0,
+                envelope_score=5.0,
+                thermal_mass=3,
+                emitters=[MiniSplitHead(id="h1", producer_id="cc_hp", nominal_btu=24000.0), fuel_em],
+            )
+            coord = DualFuelCoordinator(SystemTopology(producers=[cc_hp, fuel_prod], spaces=[sp]))
+            for mild_temp in (45.0, 55.0, 60.0, 65.0):
+                plan = coord.evaluate_conditions(
+                    outdoor_temp=mild_temp,
+                    tariffs=TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88),
+                    spaces={"main": {"current": 67.6, "heat_to": 68.0}},
+                )
+                self.assertEqual(
+                    plan.space_directives["main"].active_delivery_unit_ids,
+                    ["h1"],
+                    f"{fname} unexpectedly flipped to fuel at {mild_temp}°F",
+                )
+
+        # HIGH-1: Hybrid Mod-Con + CC HP across realistic higher electric/gas ratios never flips back at 50-65°F
+        f1_cc = Space(
+            id="f1",
+            name="First Floor",
+            floor_area_sqft=900.0,
+            ceiling_height_ft=9.5,
+            envelope_score=4.0,
+            thermal_mass=5,
+            load_factor=1.35,
+            emitters=[
+                MiniSplitHead(id="h1", producer_id="cc_hp", nominal_btu=30000.0),
+                _first_floor_emitter(),
+            ],
+        )
+        coord_cc = DualFuelCoordinator(SystemTopology(producers=[cc_hp, self.boiler], spaces=[f1_cc]))
+        for elec, gas in ((0.265, 1.85), (0.28, 1.95), (0.30, 2.10), (0.27, 1.80)):
+            tariffs = TariffSchedule(elec_cost_per_kwh=elec, gas_cost_per_therm=gas)
+            for mild_temp in (50.0, 55.0, 60.0, 65.0):
+                plan = coord_cc.evaluate_conditions(
+                    outdoor_temp=mild_temp,
+                    tariffs=tariffs,
+                    spaces={"f1": {"current": 67.6, "heat_to": 68.0}},
+                )
+                self.assertEqual(
+                    plan.space_directives["f1"].active_delivery_unit_ids,
+                    ["h1"],
+                    f"Mod-Con hybrid flipped to gas at {mild_temp}°F for ${elec}/${gas}",
+                )
+                self.assertLess(plan.diagnostics.space_crossover_temps["f1"], 50.0)
+
+        # MEDIUM-1: Legacy path caps total_q at nominal_btu * rated_afue (no false short-cycling on 50k boiler)
+        small_boiler = ModulatingBoilerProducer(
+            id="b50",
+            name="50k Mod-Con",
+            nominal_btu=50000.0,
+            rated_afue=0.95,
+            turndown_ratio=5.0,
+            primary_flow_gpm=12.0,
+        )
+        three_zones = [
+            HydronicEmitter(id=f"leg_{i}", producer_id="b50", zone_id=f"z{i}", design_gpm=3.5) for i in (1, 2, 3)
+        ]
+        st_50k = small_boiler.estimate_hydronic_state(three_zones, outdoor_temp_f=25.0, load_btu=25000.0)
+        self.assertLessEqual(st_50k.total_output_btu, 50000.0 * 0.95 + 1e-6)
+        self.assertFalse(st_50k.short_cycling)
+
+        # MEDIUM-2: Legacy path avoids double-penalizing normal winter loads (3,500-5,000 BTU/hr)
+        leg_em = HydronicEmitter(id="leg1", producer_id="alta150", zone_id="z1", design_gpm=3.5)
+        st_3500 = self.boiler.estimate_hydronic_state([leg_em], outdoor_temp_f=25.0, load_btu=3500.0)
+        st_5000 = self.boiler.estimate_hydronic_state([leg_em], outdoor_temp_f=25.0, load_btu=5000.0)
+        st_0 = self.boiler.estimate_hydronic_state([leg_em], outdoor_temp_f=65.0, load_btu=0.0)
+        self.assertGreater(st_3500.efficiency, 0.72)
+        self.assertGreater(st_5000.efficiency, st_3500.efficiency)
+        self.assertLess(st_0.efficiency, 0.66)
+
+        # LOW-4: Idle empty-emitters state sets short_cycling accurately when load_btu < min_fire_btu
+        self.assertTrue(self.boiler.estimate_hydronic_state([], load_btu=0.0).short_cycling)
+        self.assertFalse(self.boiler.estimate_hydronic_state([], load_btu=None).short_cycling)
+
+        # LOW-2: Active non-modulating fossil producer directive efficiency agrees with space_cops at low load
+        atm = ProducerProfileFactory.load_from_json(f"{profiles}/atmospheric_cast_iron_boiler_gas.json", "atm_lo")
+        furn = ProducerProfileFactory.load_from_json(f"{profiles}/furnace_gas_standard.json", "furn_lo")
+        for prod, em in (
+            (atm, HydronicEmitter(id="atm_em", producer_id="atm_lo", zone_id="z1")),
+            (furn, FurnaceRegister(id="furn_em", producer_id="furn_lo")),
+        ):
+            sp_lo = Space(
+                id="s_lo",
+                name="Small Cold",
+                floor_area_sqft=600.0,
+                envelope_score=4.0,
+                emitters=[MiniSplitHead(id="h_lo", producer_id="cc_hp", nominal_btu=18000.0), em],
+            )
+            coord_lo = DualFuelCoordinator(SystemTopology(producers=[cc_hp, prod], spaces=[sp_lo]))
+            plan_lo = coord_lo.evaluate_conditions(
+                outdoor_temp=10.0,
+                tariffs=TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88),
+                spaces={"s_lo": {"current": 67.5, "heat_to": 68.0}},
+            )
+            self.assertTrue(plan_lo.producer_directives[prod.id].is_active)
+            self.assertAlmostEqual(
+                plan_lo.producer_directives[prod.id].estimated_efficiency,
+                plan_lo.diagnostics.space_cops["s_lo"],
+                places=2,
+            )
 
 
 if __name__ == "__main__":

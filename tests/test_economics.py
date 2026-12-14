@@ -323,6 +323,301 @@ class TestEconomicsEngine(unittest.TestCase):
         self.assertLess(bb_xover, rad_xover)
         self.assertAlmostEqual(bb_xover, 29.0, delta=0.3)
 
+    def test_space_crossover_tight_envelope_zero_load_at_65f(self):
+        from hvac_crossover.models.delivery import HydronicElement, HydronicEmitter, MiniSplitHead
+        from hvac_crossover.models.enums import BoilerResetMode, EmitterType
+        from hvac_crossover.models.spaces import Space
+        from hvac_crossover.models.topology import SystemTopology
+
+        tariffs = TariffSchedule(elec_cost_per_kwh=0.25077, gas_cost_per_therm=1.8843)
+        hp = InverterHeatPumpProducer(
+            id="hp1",
+            name="HP",
+            nominal_btu=30000.0,
+            cop_curve_full_load={47.0: 3.30, 17.0: 2.00, 5.0: 1.95, -13.0: 1.75},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.748},
+            min_operational_temp_f=-13.0,
+        )
+        boiler = ModulatingBoilerProducer(
+            id="b1",
+            name="Boiler",
+            nominal_btu=150000.0,
+            fuel_type=FuelType.NATURAL_GAS,
+            rated_afue=0.95,
+            turndown_ratio=7.5,
+            reset_mode=BoilerResetMode.DEMAND_RAMP,
+            demand_ramp_base_temp_f=135.0,
+        )
+        # Tight space has load_btu == 0.0 at 65°F; must NOT falsely return 65.0°F
+        tight_space = Space(
+            id="tight",
+            name="Tight Room",
+            floor_area_sqft=400.0,
+            envelope_score=6.0,
+            thermal_mass=3,
+            emitters=[
+                MiniSplitHead(id="h1", producer_id="hp1", nominal_btu=12000.0),
+                HydronicEmitter(
+                    id="e1",
+                    producer_id="b1",
+                    zone_id="z1",
+                    design_gpm=3.5,
+                    elements=(HydronicElement(emitter_type=EmitterType.FIN_TUBE_BASEBOARD, length_ft=46.0),),
+                ),
+            ],
+        )
+        self.assertEqual(tight_space.estimated_heat_loss_btu_per_hr(68.0, 65.0), 0.0)
+        topo = SystemTopology(producers=[hp, boiler], spaces=[tight_space])
+        xover_68 = self.economics.compute_space_crossover_temperature(tight_space, tariffs, topo, indoor_temp_f=68.0)
+        xover_60 = self.economics.compute_space_crossover_temperature(tight_space, tariffs, topo, indoor_temp_f=60.0)
+        self.assertIsNotNone(xover_68)
+        self.assertIsNotNone(xover_60)
+        self.assertLess(xover_68, 45.0)
+        # Lower indoor setpoint shifts physical fin-tube ΔT and load -> different crossover temp
+        self.assertNotEqual(xover_68, xover_60)
+
+    def test_inverter_hp_delivered_cost_respects_odu_load_and_overrides(self):
+        tariffs = TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88)
+        hp = InverterHeatPumpProducer(
+            id="hp1",
+            name="HP",
+            nominal_btu=30000.0,
+            cop_curve_full_load={47.0: 3.30, 17.0: 2.00},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0},
+            min_operational_temp_f=-13.0,
+        )
+        # Baseline part-load cost at 47°F (COP=4.0)
+        cost_part = hp.delivered_cost_per_mmbtu(47.0, tariffs, part_load=True)
+        # Low ODU load fraction (0.05 < 0.20) triggers cycling penalty -> higher $/MMBtu
+        cost_cycling = hp.delivered_cost_per_mmbtu(
+            47.0,
+            tariffs,
+            part_load=True,
+            telemetry={"odu_load_fractions": {"hp1": 0.05}},
+        )
+        self.assertGreater(cost_cycling, cost_part)
+
+        # High load_btu (full 30,000 BTU) shifts COP toward full-load -> higher $/MMBtu than part-load
+        cost_full_load = hp.delivered_cost_per_mmbtu(47.0, tariffs, load_btu=30000.0, part_load=True)
+        self.assertGreater(cost_full_load, cost_part)
+
+        # elec_rate_override halves electric tariff -> halves delivered $/MMBtu
+        cost_half_rate = hp.delivered_cost_per_mmbtu(
+            47.0,
+            tariffs,
+            part_load=True,
+            telemetry={"elec_rate_override": 0.125},
+        )
+        self.assertAlmostEqual(cost_half_rate, cost_part / 2.0, places=3)
+
+    def test_high1_symmetric_fixed_fire_fossil_and_non_monotonic_crossover(self):
+        from hvac_crossover.models.delivery import FurnaceRegister, HydronicEmitter, MiniSplitHead
+        from hvac_crossover.models.producers import ProducerProfileFactory
+        from hvac_crossover.models.spaces import Space
+        from hvac_crossover.models.topology import SystemTopology
+
+        profiles = "hvac_crossover/profiles/producers/generic"
+        tariffs = TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88)
+        hp = ProducerProfileFactory.load_from_json(
+            f"{profiles}/cold_climate_heat_pump.json", "hp1", nominal_btu=30000.0
+        )
+
+        cases = [
+            ("atmospheric_cast_iron_boiler_gas.json", HydronicEmitter(id="f_em", producer_id="fuel1")),
+            ("steam_boiler_gas.json", HydronicEmitter(id="f_em", producer_id="fuel1")),
+            ("furnace_gas_standard.json", FurnaceRegister(id="f_em", producer_id="fuel1")),
+        ]
+        for fname, fuel_em in cases:
+            fuel_prod = ProducerProfileFactory.load_from_json(f"{profiles}/{fname}", "fuel1")
+            sp = Space(
+                id="room",
+                name="Room",
+                floor_area_sqft=900.0,
+                envelope_score=5.0,
+                thermal_mass=3,
+                emitters=[MiniSplitHead(id="h1", producer_id="hp1", nominal_btu=24000.0), fuel_em],
+            )
+            topo = SystemTopology(producers=[hp, fuel_prod], spaces=[sp])
+            # Low load degrades effective efficiency below rated_afue; load_btu=None uses steady rated_afue
+            _, eff_low = self.economics.evaluate_delivery_unit_cost(fuel_em, 55.0, tariffs, topo, load_btu=1000.0)
+            _, eff_steady = self.economics.evaluate_delivery_unit_cost(fuel_em, 55.0, tariffs, topo, load_btu=None)
+            self.assertLess(eff_low, fuel_prod.rated_afue)
+            self.assertAlmostEqual(eff_steady, fuel_prod.rated_afue, places=4)
+
+            # Space crossover finds cold-side transition (must NOT falsely return 65.0°F)
+            xover = self.economics.compute_space_crossover_temperature(sp, tariffs, topo, indoor_temp_f=68.0)
+            self.assertIsNotNone(xover)
+            self.assertLess(xover, 35.0, f"{fname} returned bogus crossover {xover}")
+
+        # Even with an artificially non-monotonic custom Cd_hp >> Cd_boiler, bracket scan still finds cold crossing
+        skewed_hp = InverterHeatPumpProducer(
+            id="hp_skew",
+            name="Skewed HP",
+            nominal_btu=30000.0,
+            cop_curve_full_load={47.0: 3.30, 17.0: 2.00},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0},
+            cycling_degradation_factor=0.60,
+        )
+        no_duty_boiler = ModulatingBoilerProducer(
+            id="b_noduty",
+            name="No Duty Boiler",
+            nominal_btu=100000.0,
+            fuel_type=FuelType.NATURAL_GAS,
+            rated_afue=0.95,
+            turndown_ratio=7.5,
+            duty_cycling_degradation_factor=0.0,
+        )
+        sp_skew = Space(
+            id="skew",
+            name="Skew",
+            floor_area_sqft=900.0,
+            envelope_score=4.0,
+            emitters=[
+                MiniSplitHead(id="h_skew", producer_id="hp_skew", nominal_btu=24000.0),
+                HydronicEmitter(id="b_skew", producer_id="b_noduty"),
+            ],
+        )
+        topo_skew = SystemTopology(producers=[skewed_hp, no_duty_boiler], spaces=[sp_skew])
+        xover_skew = self.economics.compute_space_crossover_temperature(sp_skew, tariffs, topo_skew)
+        self.assertIsNotNone(xover_skew)
+        self.assertLess(xover_skew, 45.0)
+
+    def test_high2_and_low1_part_load_false_and_stale_telemetry(self):
+        from hvac_crossover.models.delivery import HydronicEmitter, MiniSplitHead
+        from hvac_crossover.models.producers import ProducerProfileFactory
+        from hvac_crossover.models.spaces import Space
+        from hvac_crossover.models.topology import SystemTopology
+
+        profiles = "hvac_crossover/profiles/producers/generic"
+        hp = ProducerProfileFactory.load_from_json(
+            f"{profiles}/cold_climate_heat_pump.json", "hp1", nominal_btu=30000.0
+        )
+        boiler = ProducerProfileFactory.load_from_json(f"{profiles}/modulating_condensing_boiler.json", "b1")
+        oil_boiler = ProducerProfileFactory.load_from_json(f"{profiles}/atmospheric_cast_iron_boiler_oil.json", "b2")
+
+        # Full-load crossover must not inject zero-load ODU cycling penalty (was falsely 65.0°F for both):
+        # - mod-con at $0.22/$1.88 (COP*=2.97 < full-load COP 3.30) -> ~35.9°F
+        # - oil boiler at $0.25/$3.50 (COP*=2.09 < full-load COP 3.30) -> ~19.1°F
+        cases = (
+            (boiler, TariffSchedule(elec_cost_per_kwh=0.22, gas_cost_per_therm=1.88)),
+            (oil_boiler, TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88, oil_cost_per_gal=3.50)),
+        )
+        for prod, tariffs in cases:
+            sp = Space(
+                id="r1",
+                name="R1",
+                floor_area_sqft=800.0,
+                envelope_score=4.0,
+                emitters=[
+                    MiniSplitHead(id="h1", producer_id="hp1", nominal_btu=18000.0),
+                    HydronicEmitter(id="e1", producer_id=prod.id),
+                ],
+            )
+            topo = SystemTopology(producers=[hp, prod], spaces=[sp])
+            x_part = self.economics.compute_space_crossover_temperature(sp, tariffs, topo, part_load=True)
+            x_full = self.economics.compute_space_crossover_temperature(sp, tariffs, topo, part_load=False)
+            self.assertIsNotNone(x_part)
+            self.assertIsNotNone(x_full)
+            self.assertLess(x_full, 50.0, f"part_load=False falsely returned {x_full} for {prod.id}")
+            self.assertGreater(x_full, x_part)
+
+        # LOW-1: Stale telemetry["odu_load_fractions"] must not leak below min_operational_temp_f
+        cheap_elec = TariffSchedule(elec_cost_per_kwh=0.14, gas_cost_per_therm=1.88)
+        hp_cold = InverterHeatPumpProducer(
+            id="hp1",
+            name="HP",
+            nominal_btu=30000.0,
+            cop_curve_full_load={47.0: 3.30, 17.0: 2.00, 5.0: 1.95, -13.0: 1.75},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65, 5.0: 2.30, -13.0: 2.00},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.748},
+            min_operational_temp_f=-13.0,
+        )
+        sp_cold = Space(
+            id="rc",
+            name="Cold",
+            floor_area_sqft=800.0,
+            envelope_score=4.0,
+            emitters=[
+                MiniSplitHead(id="h1", producer_id="hp1", nominal_btu=18000.0),
+                HydronicEmitter(id="e1", producer_id="b1"),
+            ],
+        )
+        topo_cold = SystemTopology(producers=[hp_cold, boiler], spaces=[sp_cold])
+        x_clean = self.economics.compute_space_crossover_temperature(sp_cold, cheap_elec, topo_cold, telemetry={})
+        x_stale = self.economics.compute_space_crossover_temperature(
+            sp_cold, cheap_elec, topo_cold, telemetry={"odu_load_fractions": {"hp1": 0.05}}
+        )
+        self.assertEqual(x_clean, x_stale)
+
+    def test_medium1_low1_low3_below_min_temp_continuity_and_crossover_cop(self):
+        from hvac_crossover.models.delivery import HydronicEmitter, MiniSplitHead
+        from hvac_crossover.models.producers import ProducerProfileFactory
+        from hvac_crossover.models.spaces import Space
+        from hvac_crossover.models.topology import SystemTopology
+
+        profiles = "hvac_crossover/profiles/producers/generic"
+        std_hp = ProducerProfileFactory.load_from_json(
+            f"{profiles}/standard_heat_pump.json", "hp_std", nominal_btu=30000.0
+        )
+        cc_hp = ProducerProfileFactory.load_from_json(
+            f"{profiles}/cold_climate_heat_pump.json", "hp_cc", nominal_btu=30000.0
+        )
+        atm_boiler = ProducerProfileFactory.load_from_json(f"{profiles}/atmospheric_cast_iron_boiler_gas.json", "atm1")
+        mod_boiler = ProducerProfileFactory.load_from_json(f"{profiles}/modulating_condensing_boiler.json", "mod1")
+
+        # MEDIUM-1a: No downward HP cost cliff below min_operational_temp_f in delivered_cost_per_mmbtu
+        t25 = TariffSchedule(elec_cost_per_kwh=0.25, gas_cost_per_therm=1.88)
+        cost_at_min = std_hp.delivered_cost_per_mmbtu(5.0, t25, load_btu=20000.0, part_load=True)
+        cost_below_min = std_hp.delivered_cost_per_mmbtu(4.9, t25, load_btu=20000.0, part_load=True)
+        self.assertAlmostEqual(cost_below_min, cost_at_min, places=4)
+
+        # MEDIUM-1b: compute_space_crossover_temperature does not falsely drop to -15°F below min_operational_temp_f
+        sp_std = Space(
+            id="s_tight",
+            name="Tight Room",
+            floor_area_sqft=250.0,
+            envelope_score=7.0,
+            emitters=[
+                MiniSplitHead(id="h1", producer_id="hp_std", nominal_btu=9000.0),
+                HydronicEmitter(id="e1", producer_id="atm1"),
+            ],
+        )
+        topo_std = SystemTopology(producers=[std_hp, atm_boiler], spaces=[sp_std])
+        for elec, expected_min in ((0.180, 4.0), (0.182, 5.0)):
+            t_low = TariffSchedule(elec_cost_per_kwh=elec, gas_cost_per_therm=1.88)
+            xover = self.economics.compute_space_crossover_temperature(sp_std, t_low, topo_std)
+            self.assertIsNotNone(xover)
+            self.assertGreater(xover, expected_min)
+
+        sp_cc = Space(
+            id="s_cc",
+            name="Tight CC",
+            floor_area_sqft=200.0,
+            envelope_score=7.0,
+            emitters=[
+                MiniSplitHead(id="h2", producer_id="hp_cc", nominal_btu=9000.0),
+                HydronicEmitter(id="e2", producer_id="mod1"),
+            ],
+        )
+        topo_cc = SystemTopology(producers=[cc_hp, mod_boiler], spaces=[sp_cc])
+        xover_cc = self.economics.compute_space_crossover_temperature(
+            sp_cc, TariffSchedule(elec_cost_per_kwh=0.18, gas_cost_per_therm=1.88), topo_cc
+        )
+        self.assertIsNotNone(xover_cc)
+        self.assertGreater(xover_cc, 0.0)
+
+        # LOW-1: compute_crossover_cop honors efficiency_at(load_btu) for non-modulating fossil producers
+        cop_steady = self.economics.compute_crossover_cop(t25, atm_boiler, load_btu=None)
+        cop_low = self.economics.compute_crossover_cop(t25, atm_boiler, load_btu=2000.0)
+        self.assertLess(cop_low, cop_steady)
+
+        # LOW-3: ModulatingBoilerProducer.efficiency_at never inflates rated_afue < 0.70 up to 0.70
+        low_afue_boiler = ModulatingBoilerProducer(id="b_low", name="Low AFUE", rated_afue=0.50)
+        self.assertLessEqual(low_afue_boiler.efficiency_at(load_btu=1000.0), 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()
