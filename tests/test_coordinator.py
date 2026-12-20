@@ -491,6 +491,170 @@ class TestDualFuelCoordinator(unittest.TestCase):
         )
         self.assertLess(plan_no_ff.diagnostics.economic_crossover_temp, plan.diagnostics.economic_crossover_temp)
 
+    def test_outdoor_temp_unavailable_fails_safe_to_boiler(self):
+        """
+        When outdoor_temp is None, dual-fuel calling spaces fail safe to non-ambient-limited
+        heating (boiler), tariff-based crossover temp still computes, and Diagnostics flags
+        outdoor_temp_unavailable=True.
+        """
+        plan = self.coordinator.evaluate_conditions(
+            outdoor_temp=None,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 64.0, "heat_to": 68.0, "cool_to": 74.0},
+                "primary_br": {"current": 65.0, "heat_to": 68.0, "cool_to": 74.0},
+                "guest_room": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},  # HEAT_COOL deadband -> OFF
+                "first_floor": {"current": 63.0, "heat_to": 68.0, "cool_to": 74.0},
+            },
+        )
+        self.assertTrue(plan.diagnostics.outdoor_temp_unavailable)
+        self.assertGreater(plan.diagnostics.economic_crossover_temp, 0.0)
+        self.assertTrue(any("Outdoor temperature unavailable" in exp for exp in plan.diagnostics.explanations))
+
+        # Dual-fuel calling spaces use boiler, not heat pumps
+        self.assertEqual(plan.space_directives["first_floor"].active_delivery_unit_ids, ["f1_baseboard"])
+        self.assertEqual(plan.space_directives["loft"].active_delivery_unit_ids, ["loft_baseboard"])
+        self.assertEqual(plan.space_directives["primary_br"].active_delivery_unit_ids, ["master_baseboard"])
+        self.assertTrue(plan.producer_directives["alta150"].is_active)
+        self.assertFalse(plan.producer_directives["odu1"].is_active)
+        self.assertFalse(plan.producer_directives["odu2"].is_active)
+        self.assertEqual(plan.diagnostics.odu_load_fractions, {})
+
+        # Satisfied HEAT_COOL space stays OFF without guessing season
+        self.assertEqual(plan.space_directives["guest_room"].hvac_mode, HvacMode.OFF)
+        self.assertEqual(plan.space_directives["guest_room"].active_delivery_unit_ids, [])
+
+    def test_outdoor_temp_unavailable_shared_zone_secondary_and_hp_only_fallback(self):
+        """
+        When outdoor_temp is None:
+        - A vetoed SECONDARY space calling for heat still falls back to its mini-split head
+          rather than leaving the room unheated.
+        - An HP-only space calling for heat allows last-resort mini-split heating with warning.
+        - Active cooling still works cleanly.
+        """
+        # 1. Vetoed secondary space in Victorian topology
+        plan = self.coordinator.evaluate_conditions(
+            outdoor_temp=None,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 76.0, "heat_to": 68.0, "cool_to": 74.0},  # Active cooling
+                "primary_br": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},  # Satisfied
+                "guest_room": {"current": 62.0, "heat_to": 68.0, "cool_to": 74.0},  # Secondary calling
+                "first_floor": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+            },
+        )
+        self.assertTrue(plan.diagnostics.outdoor_temp_unavailable)
+        self.assertNotIn("z2", plan.producer_directives["alta150"].active_zones)
+        self.assertEqual(plan.space_directives["guest_room"].hvac_mode, HvacMode.HEAT)
+        self.assertEqual(plan.space_directives["guest_room"].active_delivery_unit_ids, ["guest_head"])
+        self.assertEqual(plan.space_directives["loft"].hvac_mode, HvacMode.COOL)
+        self.assertEqual(plan.space_directives["loft"].active_delivery_unit_ids, ["loft_head"])
+
+        # 2. HP-only space calling for heat
+        hp = ProducerProfileFactory.load_from_json("generic/cold_climate_heat_pump.json", "odu_only")
+        cabin = Space(
+            id="cabin",
+            name="Cabin",
+            emitters=[MiniSplitHead(id="cabin_head", producer_id="odu_only", nominal_btu=12000)],
+            floor_area_sqft=400,
+        )
+        coord = DualFuelCoordinator(SystemTopology(producers=[hp], spaces=[cabin]))
+        hp_plan = coord.evaluate_conditions(
+            outdoor_temp=None,
+            tariffs=self.tariffs,
+            spaces={"cabin": {"current": 60.0, "heat_to": 68.0}},
+        )
+        self.assertTrue(hp_plan.diagnostics.outdoor_temp_unavailable)
+        self.assertEqual(hp_plan.space_directives["cabin"].hvac_mode, HvacMode.HEAT)
+        self.assertEqual(hp_plan.space_directives["cabin"].active_delivery_unit_ids, ["cabin_head"])
+        self.assertTrue(hp_plan.producer_directives["odu_only"].is_active)
+        self.assertTrue(any("no non-ambient-limited" in exp for exp in hp_plan.diagnostics.explanations))
+
+    def test_temp_confidence_range_suppresses_unverified_cold_soak_overrides(self):
+        """
+        When a space's only reading comes from a cold-soaked off mini-split whose
+        directional confidence range covers heat_to (e.g. 62°F with range [61, 69]
+        against heat_to=68°F):
+        - System does not enter SETBACK_RECOVERY.
+        - Shared-zone SECONDARY does not spuriously fire its off mini-split fallback.
+        - When even the upper confidence bound drops below heat_to ([57, 64] vs 68°F),
+          recovery and secondary fallback engage normally.
+        """
+        # 1. Unverified cold-soak on secondary Guest Room in boiler season (15°F, heat_to=67 within [61, 69])
+        plan_unverified = self.coordinator.evaluate_conditions(
+            outdoor_temp=15.0,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 68.0, "heat_to": 68.0},
+                "primary_br": {"current": 68.5, "heat_to": 68.0},  # Satisfied
+                "guest_room": {
+                    "current": 62.0,
+                    "heat_to": 67.0,
+                    "temp_confidence_range": (61.0, 69.0),
+                },
+                "first_floor": {"current": 68.0, "heat_to": 68.0},
+            },
+        )
+        self.assertEqual(plan_unverified.diagnostics.system_phase, SystemPhase.PLATEAU_MAINTENANCE)
+        self.assertEqual(plan_unverified.space_directives["guest_room"].hvac_mode, HvacMode.OFF)
+        self.assertEqual(plan_unverified.space_directives["guest_room"].active_delivery_unit_ids, [])
+
+        # 2. Truly cold even at upper confidence bound (64°F < 67°F, 3°F verified deficit)
+        plan_verified = self.coordinator.evaluate_conditions(
+            outdoor_temp=15.0,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 68.0, "heat_to": 68.0},
+                "primary_br": {"current": 68.5, "heat_to": 68.0},  # Satisfied
+                "guest_room": {
+                    "current": 58.0,
+                    "heat_to": 67.0,
+                    "temp_confidence_range": (57.0, 64.0),
+                },
+                "first_floor": {"current": 68.0, "heat_to": 68.0},
+            },
+        )
+        self.assertEqual(plan_verified.diagnostics.system_phase, SystemPhase.SETBACK_RECOVERY)
+        self.assertEqual(plan_verified.space_directives["guest_room"].hvac_mode, HvacMode.HEAT)
+        self.assertEqual(plan_verified.space_directives["guest_room"].active_delivery_unit_ids, ["guest_head"])
+
+        # 3. Summer warm-soak symmetry: unverified warm-soak [71, 79] vs cool_to=74 yields
+        #    on ODU2 conflict (deadband), while verified [75, 81] holds active cooling.
+        plan_warm_unverified = self.coordinator.evaluate_conditions(
+            outdoor_temp=72.0,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+                "primary_br": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+                "guest_room": {
+                    "current": 78.0,
+                    "heat_to": 68.0,
+                    "cool_to": 74.0,
+                    "temp_confidence_range": (71.0, 79.0),
+                },
+                "first_floor": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+            },
+        )
+        self.assertEqual(plan_warm_unverified.space_directives["guest_room"].hvac_mode, HvacMode.OFF)
+
+        plan_warm_verified = self.coordinator.evaluate_conditions(
+            outdoor_temp=72.0,
+            tariffs=self.tariffs,
+            spaces={
+                "loft": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+                "primary_br": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+                "guest_room": {
+                    "current": 78.0,
+                    "heat_to": 68.0,
+                    "cool_to": 74.0,
+                    "temp_confidence_range": (75.0, 81.0),
+                },
+                "first_floor": {"current": 70.0, "heat_to": 68.0, "cool_to": 74.0},
+            },
+        )
+        self.assertEqual(plan_warm_verified.space_directives["guest_room"].hvac_mode, HvacMode.COOL)
+        self.assertEqual(plan_warm_verified.space_directives["guest_room"].active_delivery_unit_ids, ["guest_head"])
+
 
 if __name__ == "__main__":
     unittest.main()

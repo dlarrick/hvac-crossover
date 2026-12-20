@@ -81,11 +81,13 @@ class ArbitratorEngine:
             # Conflict detected!
             def is_in_deadband(sp: Space) -> bool:
                 c = space_conditions.get(sp.id)
-                return c.comfort.is_in_deadband(c.current_temp) if c else False
+                if not c:
+                    return False
+                return not c.verified_demands_heat() and not c.verified_demands_cool()
 
             def get_heat_deficit(sp: Space) -> float:
                 c = space_conditions.get(sp.id)
-                return c.comfort.heat_deficit(c.current_temp) if c else 0.0
+                return c.verified_heat_deficit() if c else 0.0
 
             all_heaters_in_deadband = all(is_in_deadband(s) for s, _ in heating_heads)
             any_cooler_active = any(not is_in_deadband(s) for s, _ in cooling_heads)
@@ -278,7 +280,7 @@ class ArbitratorEngine:
                 primary_calling = any(
                     (
                         p.id in space_conditions
-                        and space_conditions[p.id].comfort.demands_heat(space_conditions[p.id].current_temp)
+                        and space_conditions[p.id].verified_demands_heat()
                         and any(
                             isinstance(e, HydronicEmitter)
                             and (e.producer_id, e.zone_id) == zone_key
@@ -290,9 +292,7 @@ class ArbitratorEngine:
                 )
             else:
                 primary_calling = any(
-                    space_conditions[p.id].comfort.demands_heat(space_conditions[p.id].current_temp)
-                    for p in primaries
-                    if p.id in space_conditions
+                    space_conditions[p.id].verified_demands_heat() for p in primaries if p.id in space_conditions
                 )
 
             if not primary_calling:

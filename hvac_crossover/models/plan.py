@@ -52,6 +52,7 @@ class Diagnostics:
     boiler_return_temps: dict[str, float] = field(default_factory=dict)
     boiler_efficiencies: dict[str, float] = field(default_factory=dict)
     boiler_condensing_states: dict[str, CondensingState] = field(default_factory=dict)
+    outdoor_temp_unavailable: bool = False
     explanations: list[str] = field(default_factory=list)
 
 
