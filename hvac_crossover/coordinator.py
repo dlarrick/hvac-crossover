@@ -83,6 +83,7 @@ class DualFuelCoordinator:
         space_hp_load_fractions: dict[str, float] = {}
 
         # Pre-pass: classify demand per space (OFF / COOL / HEAT) and identify active callers
+        outdoor_unavailable = snapshot.outdoor_temp is None
         heating_spaces: list[Space] = []
         actively_calling_heat_ids: set[str] = set()
         space_losses: dict[str, float] = {}
@@ -125,10 +126,16 @@ class DualFuelCoordinator:
             demands_heat = demands_heat_active
             demands_cool = demands_cool_active
             if not demands_heat and not demands_cool:
-                # Let emitters' own thermostats control cycling. Use a
-                # reasonable mode depending on outdoor temperature.
-                demands_cool = cond.comfort.demands_cool(snapshot.outdoor_temp)
-                demands_heat = cond.comfort.demands_heat(snapshot.outdoor_temp)
+                if snapshot.outdoor_temp is not None:
+                    # Let emitters' own thermostats control cycling. Use a
+                    # reasonable mode depending on outdoor temperature.
+                    demands_cool = cond.comfort.demands_cool(snapshot.outdoor_temp)
+                    demands_heat = cond.comfort.demands_heat(snapshot.outdoor_temp)
+                else:
+                    # Without outdoor temperature, preserve standby only when comfort bounds
+                    # explicitly specify single-mode heating or cooling; keep HEAT_COOL idle.
+                    demands_heat = cond.comfort.heat_to is not None and cond.comfort.cool_to is None
+                    demands_cool = cond.comfort.cool_to is not None and cond.comfort.heat_to is None
 
             # Cooling Demand
             if demands_cool:
@@ -145,232 +152,272 @@ class DualFuelCoordinator:
                 heating_spaces.append(space)
                 if demands_heat_active:
                     actively_calling_heat_ids.add(space.id)
-                q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
-                deficit = cond.comfort.heat_deficit(cond.current_temp)
-                horizon = max(0.25, self.config.recovery_horizon_hours)
-                q_req = q_loss + (space.thermal_capacitance_btu_per_f * deficit / horizon)
-                space_losses[space.id] = q_loss
-                space_required_rates[space.id] = q_req
+                if snapshot.outdoor_temp is not None:
+                    q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
+                    deficit = cond.comfort.heat_deficit(cond.current_temp)
+                    horizon = max(0.25, self.config.recovery_horizon_hours)
+                    q_req = q_loss + (space.thermal_capacitance_btu_per_f * deficit / horizon)
+                    space_losses[space.id] = q_loss
+                    space_required_rates[space.id] = q_req
+                else:
+                    space_losses[space.id] = 0.0
+                    space_required_rates[space.id] = 0.0
 
-        # Precompute available HP capacity (ODU-shared), space load fractions, and per-ODU load fractions
-        hp_caps_btu: dict[str, float] = {}
-        capacity_peer_ids = actively_calling_heat_ids if actively_calling_heat_ids else {s.id for s in heating_spaces}
-        for space in heating_spaces:
-            hp_cap = self._space_available_hp_capacity_btu(
-                space=space,
-                outdoor_temp_f=snapshot.outdoor_temp,
-                calling_space_ids=capacity_peer_ids | {space.id},
+        odu_load_fractions: dict[str, float] = {}
+        if outdoor_unavailable:
+            explanations.append(
+                "Outdoor temperature unavailable; failing safe to non-ambient-limited heating where available."
             )
-            hp_caps_btu[space.id] = hp_cap
-            if hp_cap > 0:
-                lf = min(1.0, space_required_rates[space.id] / hp_cap)
-            else:
-                lf = 1.0
-            space_hp_load_fractions[space.id] = round(lf, 3)
-
-        odu_load_fractions = self._compute_odu_load_fractions(
-            heating_spaces=heating_spaces,
-            actively_calling_heat_ids=actively_calling_heat_ids,
-            space_required_rates=space_required_rates,
-            outdoor_temp_f=snapshot.outdoor_temp,
-        )
-
-        # 3A. Multi-Zone Modulating Boiler Coalition Evaluation (Top-Down Fixed-Point Pruning)
-        coalition_boiler_eval = self._evaluate_boiler_coalitions(
-            heating_spaces=heating_spaces,
-            actively_calling_heat_ids=actively_calling_heat_ids,
-            snapshot=snapshot,
-            space_required_rates=space_required_rates,
-            space_hp_load_fractions=space_hp_load_fractions,
-            odu_load_fractions=odu_load_fractions,
-        )
-
-        # Identify shared boiler zones where an actively calling SECONDARY space
-        # suffers a true HP capacity shortfall or lockout and needs the shared boiler zone.
-        secondary_needs_shared_zone: set[tuple[str, str]] = set()
-        for space in heating_spaces:
-            if space.id not in actively_calling_heat_ids or space.shared_boiler_role != SharedBoilerRole.SECONDARY:
-                continue
-            hp_cap = hp_caps_btu.get(space.id, 0.0)
-            q_loss = space_losses[space.id]
-            net_hp = hp_cap - q_loss
-            hp_rise = (
-                net_hp / space.thermal_capacitance_btu_per_f
-                if space.thermal_capacitance_btu_per_f > 0
-                else float("inf")
-            )
-            if hp_cap <= 0.0 or net_hp <= 0.0 or hp_rise < self.config.min_progress_rate_f_per_hr:
-                for e in space.emitters:
-                    if isinstance(e, HydronicEmitter):
-                        secondary_needs_shared_zone.add((e.producer_id, e.zone_id))
-
-        # 3B. Per-Space Emitter Selection, Capacity Shortfall & Comfort Lever
-        for space in heating_spaces:
-            cond = snapshot.spaces[space.id]
-            q_loss = space_losses[space.id]
-            q_req = space_required_rates[space.id]
-            lf = space_hp_load_fractions[space.id]
-            actively_calling = space.id in actively_calling_heat_ids
-
-            # Build per-emitter cost ranking using load-interpolated HP COP & coalition boiler economics
-            ranked = self._rank_space_emitters_with_coalition(
-                space=space,
-                snapshot=snapshot,
-                load_btu=q_req,
-                load_fraction=lf,
-                coalition_eval=coalition_boiler_eval.get(space.id),
-                odu_load_fractions=odu_load_fractions,
-            )
-            if not ranked:
-                continue
-
-            best_emitter, best_cost, best_eff = ranked[0]
-            if best_cost == float("inf"):
-                candidate_space_modes[space.id] = HvacMode.OFF
-                candidate_emitters[space.id] = []
-                explanations.append(
-                    f"Space '{space.name}' heating unavailable: all delivery units locked out "
-                    f"due to low outdoor temperature ({snapshot.outdoor_temp:.1f}°F)."
-                )
-                continue
-
-            space_costs[space.id] = round(best_cost, 2)
-            space_cops[space.id] = round(best_eff, 2)
-            ranked_by_id = {em.id: (c, ef) for em, c, ef in ranked}
-
-            # Start with all viable (non-locked-out) emitters of the winning type
-            winning_type = type(best_emitter)
-            all_of_type = [
-                e
-                for e in space.emitters
-                if isinstance(e, winning_type) and ranked_by_id.get(e.id, (float("inf"), 0.0))[0] != float("inf")
-            ]
-            selected_emitters: list[DeliveryUnit] = list(all_of_type)
-
-            # Comfort lever (RAPID_ALL_SOURCES) and true capacity-shortfall override apply only when actively calling
-            if actively_calling:
-                # If a SECONDARY space on our shared zone has an HP shortfall/lockout,
-                # force this calling PRIMARY space onto boiler-only so dual-producer or HP
-                # does not prematurely satisfy the shared thermostat and starve SECONDARY.
-                forced_shared_hydronics = [
+            for space in heating_spaces:
+                non_hp_emitters = [
                     e
                     for e in space.emitters
-                    if space.shared_boiler_role == SharedBoilerRole.PRIMARY
-                    and isinstance(e, HydronicEmitter)
-                    and (e.producer_id, e.zone_id) in secondary_needs_shared_zone
+                    if (prod := self.topology.get_producer(e.producer_id)) is not None
+                    and not isinstance(prod, InverterHeatPumpProducer)
                 ]
-                if cond.recovery_mode == RecoveryMode.RAPID_ALL_SOURCES:
-                    all_viable = self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
-                    if all_viable:
-                        selected_emitters = all_viable
-                        explanations.append(
-                            f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
-                        )
-                elif forced_shared_hydronics:
-                    selected_emitters = forced_shared_hydronics
-                    first_cost, first_eff = ranked_by_id.get(forced_shared_hydronics[0].id, (best_cost, best_eff))
-                    space_costs[space.id] = round(first_cost, 2)
-                    space_cops[space.id] = round(first_eff, 2)
-                    explanations.append(
-                        f"Space '{space.name}' dispatched boiler-only on shared zone "
-                        f"'{forced_shared_hydronics[0].zone_id}' to support secondary space with HP shortfall."
-                    )
+                if non_hp_emitters:
+                    winning_type = type(non_hp_emitters[0])
+                    selected_emitters = [e for e in non_hp_emitters if isinstance(e, winning_type)]
                 else:
-                    # Check true physical capacity shortfall: unable to sustain setpoint or make nontrivial progress.
-                    # For DEMAND_RAMP boilers, distinguish instantaneous cold-start output (`primary_cap`)
-                    # from sustainable ramped output (`sustained_cap` at `demand_ramp_max_temp_f`) so a
-                    # 150k boiler starting at 135°F is never switched off and deadlocked at t=0.
-                    primary_cap = self._emitters_capacity_btu(
-                        space=space,
-                        emitters=selected_emitters,
-                        snapshot=snapshot,
-                        hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
-                        use_max_ramp=False,
-                    )
-                    sustained_cap = self._emitters_capacity_btu(
-                        space=space,
-                        emitters=selected_emitters,
-                        snapshot=snapshot,
-                        hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
-                        use_max_ramp=True,
-                    )
-                    net_btu = primary_cap - q_loss
-                    sustained_net = sustained_cap - q_loss
-                    sustained_rise = (
-                        sustained_net / space.thermal_capacitance_btu_per_f
-                        if space.thermal_capacitance_btu_per_f > 0
-                        else float("inf")
-                    )
-                    permanent_shortfall = (
-                        sustained_net <= 0.0 or sustained_rise < self.config.min_progress_rate_f_per_hr
-                    )
-                    transient_ramp_deficit = (not permanent_shortfall) and net_btu <= 0.0
-                    if permanent_shortfall or transient_ramp_deficit:
-                        alt_emitters = [
-                            e
-                            for e in self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
-                            if not isinstance(e, winning_type)
-                        ]
-                        if alt_emitters:
-                            alt_cap = self._emitters_capacity_btu(
-                                space=space,
-                                emitters=alt_emitters,
-                                snapshot=snapshot,
-                                hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
-                                use_max_ramp=True,
-                            )
-                            alt_net = alt_cap - q_loss
-                            alt_rise = (
-                                alt_net / space.thermal_capacitance_btu_per_f
-                                if space.thermal_capacitance_btu_per_f > 0
-                                else float("inf")
-                            )
-                            if (
-                                permanent_shortfall
-                                and alt_net > 0.0
-                                and alt_rise >= self.config.min_progress_rate_f_per_hr
-                            ):
-                                selected_emitters = alt_emitters
-                                alt_cost, alt_eff = ranked_by_id.get(alt_emitters[0].id, (best_cost, best_eff))
-                                space_costs[space.id] = round(alt_cost, 2)
-                                space_cops[space.id] = round(alt_eff, 2)
-                                explanations.append(
-                                    f"Space '{space.name}' capacity shortfall on primary source "
-                                    f"({sustained_cap:.0f} BTU/hr vs {q_loss:.0f} BTU/hr load, "
-                                    f"{sustained_rise:.2f}°F/hr): switched to higher-capacity alternative."
-                                )
-                            else:
-                                # Keep primary source active (allowing demand-ramp boilers to ramp!)
-                                # while supplementing with alternative heating sources.
-                                selected_emitters = list(selected_emitters) + alt_emitters
-                                explanations.append(
-                                    f"Space '{space.name}' capacity shortfall ({primary_cap:.0f} BTU/hr vs "
-                                    f"{q_loss:.0f} BTU/hr load): engaging supplemental heating sources."
-                                )
+                    selected_emitters = [e for e in space.emitters if isinstance(e, MiniSplitHead)]
+                    if selected_emitters:
+                        explanations.append(
+                            f"Space '{space.name}' has no non-ambient-limited heating source; "
+                            "allowing heat pump fallback without outdoor temperature verification."
+                        )
+                candidate_emitters[space.id] = [e.id for e in selected_emitters]
+                for e in selected_emitters:
+                    if isinstance(e, HydronicEmitter):
+                        requested_boiler_zones.add((e.producer_id, e.zone_id))
+        else:
+            assert snapshot.outdoor_temp is not None
+            # Precompute available HP capacity (ODU-shared), space load fractions, and per-ODU load fractions
+            hp_caps_btu: dict[str, float] = {}
+            capacity_peer_ids = (
+                actively_calling_heat_ids if actively_calling_heat_ids else {s.id for s in heating_spaces}
+            )
+            for space in heating_spaces:
+                hp_cap = self._space_available_hp_capacity_btu(
+                    space=space,
+                    outdoor_temp_f=snapshot.outdoor_temp,
+                    calling_space_ids=capacity_peer_ids | {space.id},
+                )
+                hp_caps_btu[space.id] = hp_cap
+                if hp_cap > 0:
+                    lf = min(1.0, space_required_rates[space.id] / hp_cap)
+                else:
+                    lf = 1.0
+                space_hp_load_fractions[space.id] = round(lf, 3)
 
-            candidate_emitters[space.id] = [e.id for e in selected_emitters]
-            for e in selected_emitters:
-                if isinstance(e, HydronicEmitter):
-                    requested_boiler_zones.add((e.producer_id, e.zone_id))
+            odu_load_fractions = self._compute_odu_load_fractions(
+                heating_spaces=heating_spaces,
+                actively_calling_heat_ids=actively_calling_heat_ids,
+                space_required_rates=space_required_rates,
+                outdoor_temp_f=snapshot.outdoor_temp,
+            )
 
-            # If any heat pump head in space was locked out by low temperature, explain:
-            if any(isinstance(e, HydronicEmitter) for e in selected_emitters):
-                for e in space.emitters:
-                    if isinstance(e, MiniSplitHead):
-                        prod = self.topology.get_producer(e.producer_id)
-                        if isinstance(prod, InverterHeatPumpProducer) and not prod.is_within_envelope(
-                            snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
-                        ):
-                            effective_cutoff = prod.effective_min_temp_f(self.config.heat_pump_min_temp_safety_band_f)
+            # 3A. Multi-Zone Modulating Boiler Coalition Evaluation (Top-Down Fixed-Point Pruning)
+            coalition_boiler_eval = self._evaluate_boiler_coalitions(
+                heating_spaces=heating_spaces,
+                actively_calling_heat_ids=actively_calling_heat_ids,
+                snapshot=snapshot,
+                space_required_rates=space_required_rates,
+                space_hp_load_fractions=space_hp_load_fractions,
+                odu_load_fractions=odu_load_fractions,
+            )
+
+            # Identify shared boiler zones where an actively calling SECONDARY space
+            # suffers a true HP capacity shortfall or lockout and needs the shared boiler zone.
+            secondary_needs_shared_zone: set[tuple[str, str]] = set()
+            for space in heating_spaces:
+                if space.id not in actively_calling_heat_ids or space.shared_boiler_role != SharedBoilerRole.SECONDARY:
+                    continue
+                hp_cap = hp_caps_btu.get(space.id, 0.0)
+                q_loss = space_losses[space.id]
+                net_hp = hp_cap - q_loss
+                hp_rise = (
+                    net_hp / space.thermal_capacitance_btu_per_f
+                    if space.thermal_capacitance_btu_per_f > 0
+                    else float("inf")
+                )
+                if hp_cap <= 0.0 or net_hp <= 0.0 or hp_rise < self.config.min_progress_rate_f_per_hr:
+                    for e in space.emitters:
+                        if isinstance(e, HydronicEmitter):
+                            secondary_needs_shared_zone.add((e.producer_id, e.zone_id))
+
+            # 3B. Per-Space Emitter Selection, Capacity Shortfall & Comfort Lever
+            for space in heating_spaces:
+                cond = snapshot.spaces[space.id]
+                q_loss = space_losses[space.id]
+                q_req = space_required_rates[space.id]
+                lf = space_hp_load_fractions[space.id]
+                actively_calling = space.id in actively_calling_heat_ids
+
+                # Build per-emitter cost ranking using load-interpolated HP COP & coalition boiler economics
+                ranked = self._rank_space_emitters_with_coalition(
+                    space=space,
+                    snapshot=snapshot,
+                    load_btu=q_req,
+                    load_fraction=lf,
+                    coalition_eval=coalition_boiler_eval.get(space.id),
+                    odu_load_fractions=odu_load_fractions,
+                )
+                if not ranked:
+                    continue
+
+                best_emitter, best_cost, best_eff = ranked[0]
+                if best_cost == float("inf"):
+                    candidate_space_modes[space.id] = HvacMode.OFF
+                    candidate_emitters[space.id] = []
+                    explanations.append(
+                        f"Space '{space.name}' heating unavailable: all delivery units locked out "
+                        f"due to low outdoor temperature ({snapshot.outdoor_temp:.1f}°F)."
+                    )
+                    continue
+
+                space_costs[space.id] = round(best_cost, 2)
+                space_cops[space.id] = round(best_eff, 2)
+                ranked_by_id = {em.id: (c, ef) for em, c, ef in ranked}
+
+                # Start with all viable (non-locked-out) emitters of the winning type
+                winning_type = type(best_emitter)
+                all_of_type = [
+                    e
+                    for e in space.emitters
+                    if isinstance(e, winning_type) and ranked_by_id.get(e.id, (float("inf"), 0.0))[0] != float("inf")
+                ]
+                selected_emitters = list(all_of_type)
+
+                # Comfort lever (RAPID_ALL_SOURCES) and true capacity-shortfall override
+                # apply only when actively calling.
+                if actively_calling:
+                    # If a SECONDARY space on our shared zone has an HP shortfall/lockout,
+                    # force this calling PRIMARY space onto boiler-only so dual-producer or HP
+                    # does not prematurely satisfy the shared thermostat and starve SECONDARY.
+                    forced_shared_hydronics = [
+                        e
+                        for e in space.emitters
+                        if space.shared_boiler_role == SharedBoilerRole.PRIMARY
+                        and isinstance(e, HydronicEmitter)
+                        and (e.producer_id, e.zone_id) in secondary_needs_shared_zone
+                    ]
+                    if cond.recovery_mode == RecoveryMode.RAPID_ALL_SOURCES:
+                        all_viable = self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
+                        if all_viable:
+                            selected_emitters = all_viable
                             explanations.append(
-                                f"Heat pump '{prod.name}' locked out: outdoor temperature "
-                                f"{snapshot.outdoor_temp:.1f}°F "
-                                f"is below safe operational threshold {effective_cutoff:.1f}°F "
-                                f"({prod.min_operational_temp_f:.1f}°F envelope + "
-                                f"{self.config.heat_pump_min_temp_safety_band_f:.1f}°F safety band). "
-                                f"Dispatched hydronic heat."
+                                f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
                             )
-                            break
+                    elif forced_shared_hydronics:
+                        selected_emitters = forced_shared_hydronics
+                        first_cost, first_eff = ranked_by_id.get(forced_shared_hydronics[0].id, (best_cost, best_eff))
+                        space_costs[space.id] = round(first_cost, 2)
+                        space_cops[space.id] = round(first_eff, 2)
+                        explanations.append(
+                            f"Space '{space.name}' dispatched boiler-only on shared zone "
+                            f"'{forced_shared_hydronics[0].zone_id}' to support secondary space with HP shortfall."
+                        )
+                    else:
+                        # Check true physical capacity shortfall: unable to sustain setpoint
+                        # or make nontrivial progress. For DEMAND_RAMP boilers, distinguish
+                        # instantaneous cold-start output (`primary_cap`) from sustainable
+                        # ramped output (`sustained_cap` at `demand_ramp_max_temp_f`) so a
+                        # 150k boiler starting at 135°F is never switched off and deadlocked at t=0.
+                        primary_cap = self._emitters_capacity_btu(
+                            space=space,
+                            emitters=selected_emitters,
+                            snapshot=snapshot,
+                            hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                            use_max_ramp=False,
+                        )
+                        sustained_cap = self._emitters_capacity_btu(
+                            space=space,
+                            emitters=selected_emitters,
+                            snapshot=snapshot,
+                            hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                            use_max_ramp=True,
+                        )
+                        net_btu = primary_cap - q_loss
+                        sustained_net = sustained_cap - q_loss
+                        sustained_rise = (
+                            sustained_net / space.thermal_capacitance_btu_per_f
+                            if space.thermal_capacitance_btu_per_f > 0
+                            else float("inf")
+                        )
+                        permanent_shortfall = (
+                            sustained_net <= 0.0 or sustained_rise < self.config.min_progress_rate_f_per_hr
+                        )
+                        transient_ramp_deficit = (not permanent_shortfall) and net_btu <= 0.0
+                        if permanent_shortfall or transient_ramp_deficit:
+                            alt_emitters = [
+                                e
+                                for e in self._viable_heating_emitters_for_space(
+                                    space, snapshot, actively_calling_heat_ids
+                                )
+                                if not isinstance(e, winning_type)
+                            ]
+                            if alt_emitters:
+                                alt_cap = self._emitters_capacity_btu(
+                                    space=space,
+                                    emitters=alt_emitters,
+                                    snapshot=snapshot,
+                                    hp_cap_btu=hp_caps_btu.get(space.id, 0.0),
+                                    use_max_ramp=True,
+                                )
+                                alt_net = alt_cap - q_loss
+                                alt_rise = (
+                                    alt_net / space.thermal_capacitance_btu_per_f
+                                    if space.thermal_capacitance_btu_per_f > 0
+                                    else float("inf")
+                                )
+                                if (
+                                    permanent_shortfall
+                                    and alt_net > 0.0
+                                    and alt_rise >= self.config.min_progress_rate_f_per_hr
+                                ):
+                                    selected_emitters = alt_emitters
+                                    alt_cost, alt_eff = ranked_by_id.get(alt_emitters[0].id, (best_cost, best_eff))
+                                    space_costs[space.id] = round(alt_cost, 2)
+                                    space_cops[space.id] = round(alt_eff, 2)
+                                    explanations.append(
+                                        f"Space '{space.name}' capacity shortfall on primary source "
+                                        f"({sustained_cap:.0f} BTU/hr vs {q_loss:.0f} BTU/hr load, "
+                                        f"{sustained_rise:.2f}°F/hr): switched to higher-capacity alternative."
+                                    )
+                                else:
+                                    # Keep primary source active (allowing demand-ramp boilers to ramp!)
+                                    # while supplementing with alternative heating sources.
+                                    selected_emitters = list(selected_emitters) + alt_emitters
+                                    explanations.append(
+                                        f"Space '{space.name}' capacity shortfall ({primary_cap:.0f} BTU/hr vs "
+                                        f"{q_loss:.0f} BTU/hr load): engaging supplemental heating sources."
+                                    )
+
+                candidate_emitters[space.id] = [e.id for e in selected_emitters]
+                for e in selected_emitters:
+                    if isinstance(e, HydronicEmitter):
+                        requested_boiler_zones.add((e.producer_id, e.zone_id))
+
+                # If any heat pump head in space was locked out by low temperature, explain:
+                if any(isinstance(e, HydronicEmitter) for e in selected_emitters):
+                    for e in space.emitters:
+                        if isinstance(e, MiniSplitHead):
+                            prod = self.topology.get_producer(e.producer_id)
+                            if isinstance(prod, InverterHeatPumpProducer) and not prod.is_within_envelope(
+                                snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
+                            ):
+                                effective_cutoff = prod.effective_min_temp_f(
+                                    self.config.heat_pump_min_temp_safety_band_f
+                                )
+                                explanations.append(
+                                    f"Heat pump '{prod.name}' locked out: outdoor temperature "
+                                    f"{snapshot.outdoor_temp:.1f}°F "
+                                    f"is below safe operational threshold {effective_cutoff:.1f}°F "
+                                    f"({prod.min_operational_temp_f:.1f}°F envelope + "
+                                    f"{self.config.heat_pump_min_temp_safety_band_f:.1f}°F safety band). "
+                                    f"Dispatched hydronic heat."
+                                )
+                                break
 
         # 4. Shared Hydronic Zone Valve Arbitration
         approved_boiler_zones, vetoed_secondaries, boiler_explanations = self.arbitrator.arbitrate_shared_boiler_zones(
@@ -468,9 +515,13 @@ class DualFuelCoordinator:
         odu_operational_modes: dict[str, str] = {}
         for producer in self.topology.producers:
             if producer.producer_type == ProducerType.INVERTER_HEAT_PUMP:
-                # Check low ambient operational envelope lockout
-                if isinstance(producer, InverterHeatPumpProducer) and not producer.is_within_envelope(
-                    snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
+                # Check low ambient operational envelope lockout when outdoor temp is known
+                if (
+                    snapshot.outdoor_temp is not None
+                    and isinstance(producer, InverterHeatPumpProducer)
+                    and not producer.is_within_envelope(
+                        snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
+                    )
                 ):
                     odu_operational_modes[producer.id] = HvacMode.OFF.value
                     producer_directives[producer.id] = ProducerDirective(
@@ -532,7 +583,7 @@ class DualFuelCoordinator:
                     outdoor_temp_f=snapshot.outdoor_temp,
                     room_temps_by_zone=room_temps_by_zone or None,
                     call_minutes=call_mins,
-                    load_btu=active_load_btu if is_active else None,
+                    load_btu=active_load_btu if (is_active and not outdoor_unavailable) else None,
                 )
 
                 producer_directives[producer.id] = ProducerDirective(
@@ -561,7 +612,9 @@ class DualFuelCoordinator:
                         active_load_btu += space_required_rates.get(s.id, 0.0)
                 is_active = len(active_zones) > 0 or has_active_emitter
                 if hasattr(producer, "efficiency_at"):
-                    eff = producer.efficiency_at(load_btu=active_load_btu if is_active else None)
+                    eff = producer.efficiency_at(
+                        load_btu=active_load_btu if (is_active and not outdoor_unavailable) else None
+                    )
                 else:
                     eff = getattr(producer, "rated_afue", 0.80)
                 producer_directives[producer.id] = ProducerDirective(
@@ -624,14 +677,18 @@ class DualFuelCoordinator:
                 for e in s.emitters
             )
         ]
-        diagnostic_odu_load_fractions = self._compute_odu_load_fractions(
-            heating_spaces=dispatched_hp_spaces,
-            actively_calling_heat_ids=actively_calling_heat_ids,
-            space_required_rates=space_required_rates,
-            outdoor_temp_f=snapshot.outdoor_temp,
-            active_emitter_ids_by_space={
-                s_id: set(s_dir.active_delivery_unit_ids) for s_id, s_dir in space_directives.items()
-            },
+        diagnostic_odu_load_fractions = (
+            self._compute_odu_load_fractions(
+                heating_spaces=dispatched_hp_spaces,
+                actively_calling_heat_ids=actively_calling_heat_ids,
+                space_required_rates=space_required_rates,
+                outdoor_temp_f=snapshot.outdoor_temp,
+                active_emitter_ids_by_space={
+                    s_id: set(s_dir.active_delivery_unit_ids) for s_id, s_dir in space_directives.items()
+                },
+            )
+            if snapshot.outdoor_temp is not None
+            else {}
         )
 
         diagnostics = Diagnostics(
@@ -647,6 +704,7 @@ class DualFuelCoordinator:
             boiler_return_temps=boiler_return_temps,
             boiler_efficiencies=boiler_efficiencies,
             boiler_condensing_states=boiler_condensing_states,
+            outdoor_temp_unavailable=outdoor_unavailable,
             explanations=explanations,
         )
 
@@ -1106,6 +1164,38 @@ class DualFuelCoordinator:
             )
             return
 
+        if snapshot.outdoor_temp is None:
+            non_vetoed = [
+                e
+                for e in secondary.emitters
+                if not (isinstance(e, HydronicEmitter) and (e.producer_id, e.zone_id) == zone_key)
+                and self.topology.get_producer(e.producer_id) is not None
+            ]
+            non_hp_alts = [
+                e
+                for e in non_vetoed
+                if not isinstance(self.topology.get_producer(e.producer_id), InverterHeatPumpProducer)
+            ]
+            chosen_alts = non_hp_alts if non_hp_alts else [e for e in non_vetoed if isinstance(e, MiniSplitHead)]
+            if chosen_alts:
+                winning_type = type(chosen_alts[0])
+                all_of_type = [e for e in chosen_alts if isinstance(e, winning_type)]
+                candidate_emitters[secondary.id] = [e.id for e in all_of_type]
+                candidate_space_modes[secondary.id] = HvacMode.HEAT
+                explanations.append(
+                    f"Shared hydronic zone '{zone_id}' call cancelled: Primary space '{primary_name}' "
+                    f"is satisfied / not calling. Secondary space '{secondary.name}' falling back to "
+                    f"alternative emitter '{all_of_type[0].id}' (outdoor temperature unavailable)."
+                )
+            else:
+                candidate_space_modes[secondary.id] = HvacMode.OFF
+                explanations.append(
+                    f"Shared hydronic zone '{zone_id}' call cancelled: Primary space '{primary_name}' "
+                    f"is satisfied / not calling. Secondary space '{secondary.name}' heating unavailable "
+                    f"(no alternative emitters available)."
+                )
+            return
+
         load_btu = secondary.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
         fallback_tel = dict(snapshot.telemetry)
         if odu_load_fractions:
@@ -1153,7 +1243,7 @@ class DualFuelCoordinator:
 
     def evaluate_conditions(
         self,
-        outdoor_temp: float,
+        outdoor_temp: float | None,
         tariffs: TariffSchedule,
         spaces: dict[str, dict[str, Any]],
         solar_export_watts: float = 0.0,

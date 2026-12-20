@@ -13,7 +13,7 @@ class SystemSnapshot:
     Complete ground-truth state of the environment and spaces at a single point in time.
     """
 
-    outdoor_temp: float
+    outdoor_temp: float | None
     tariffs: TariffSchedule
     spaces: dict[str, SpaceCondition]
 
