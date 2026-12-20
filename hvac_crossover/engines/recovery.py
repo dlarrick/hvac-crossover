@@ -17,16 +17,16 @@ class RecoveryEngine:
 
     def is_space_in_recovery(self, condition: SpaceCondition) -> bool:
         """
-        True if the space has a thermal deficit meeting or exceeding the recovery threshold.
+        True if the space has a verified thermal deficit meeting or exceeding the recovery threshold.
         """
-        deficit = condition.comfort.heat_deficit(condition.current_temp)
+        deficit = condition.verified_heat_deficit()
         return deficit >= self.config.recovery_delta_threshold_f
 
     def is_space_at_plateau(self, condition: SpaceCondition) -> bool:
         """
         True if the space is close enough to target to maintain steady-state plateau.
         """
-        deficit = condition.comfort.heat_deficit(condition.current_temp)
+        deficit = condition.verified_heat_deficit()
         return deficit <= self.config.plateau_delta_threshold_f
 
     def calculate_recovery_energy_btu(
@@ -40,7 +40,7 @@ class RecoveryEngine:
         Calculates total BTUs required to recover this space from setback within target_hours:
         BTU = (Thermal Capacitance * Delta_T) + (Envelope Heat Loss Rate * target_hours)
         """
-        delta_t = condition.comfort.heat_deficit(condition.current_temp)
+        delta_t = condition.verified_heat_deficit()
         if delta_t <= 0:
             return 0.0
 

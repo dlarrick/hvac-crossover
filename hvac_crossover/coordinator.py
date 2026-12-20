@@ -121,8 +121,8 @@ class DualFuelCoordinator:
                 explanations.append(f"Space '{space.name}' delivery units turned OFF due to open window/skylight.")
                 continue
 
-            demands_heat_active = cond.comfort.demands_heat(cond.current_temp)
-            demands_cool_active = cond.comfort.demands_cool(cond.current_temp)
+            demands_heat_active = cond.verified_demands_heat()
+            demands_cool_active = cond.verified_demands_cool()
             demands_heat = demands_heat_active
             demands_cool = demands_cool_active
             if not demands_heat and not demands_cool:
@@ -154,7 +154,7 @@ class DualFuelCoordinator:
                     actively_calling_heat_ids.add(space.id)
                 if snapshot.outdoor_temp is not None:
                     q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
-                    deficit = cond.comfort.heat_deficit(cond.current_temp)
+                    deficit = cond.verified_heat_deficit()
                     horizon = max(0.25, self.config.recovery_horizon_hours)
                     q_req = q_loss + (space.thermal_capacitance_btu_per_f * deficit / horizon)
                     space_losses[space.id] = q_loss
@@ -288,9 +288,17 @@ class DualFuelCoordinator:
                 ]
                 selected_emitters = list(all_of_type)
 
-                # Comfort lever (RAPID_ALL_SOURCES) and true capacity-shortfall override
-                # apply only when actively calling.
-                if actively_calling:
+                # Comfort lever (RAPID_ALL_SOURCES) and true capacity-shortfall override.
+                if cond.recovery_mode == RecoveryMode.RAPID_ALL_SOURCES and cond.comfort.demands_heat(
+                    cond.current_temp
+                ):
+                    all_viable = self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
+                    if all_viable:
+                        selected_emitters = all_viable
+                        explanations.append(
+                            f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
+                        )
+                elif actively_calling:
                     # If a SECONDARY space on our shared zone has an HP shortfall/lockout,
                     # force this calling PRIMARY space onto boiler-only so dual-producer or HP
                     # does not prematurely satisfy the shared thermostat and starve SECONDARY.
@@ -301,14 +309,7 @@ class DualFuelCoordinator:
                         and isinstance(e, HydronicEmitter)
                         and (e.producer_id, e.zone_id) in secondary_needs_shared_zone
                     ]
-                    if cond.recovery_mode == RecoveryMode.RAPID_ALL_SOURCES:
-                        all_viable = self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
-                        if all_viable:
-                            selected_emitters = all_viable
-                            explanations.append(
-                                f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
-                            )
-                    elif forced_shared_hydronics:
+                    if forced_shared_hydronics:
                         selected_emitters = forced_shared_hydronics
                         first_cost, first_eff = ranked_by_id.get(forced_shared_hydronics[0].id, (best_cost, best_eff))
                         space_costs[space.id] = round(first_cost, 2)
@@ -1146,7 +1147,7 @@ class DualFuelCoordinator:
         """
         boiler_id, zone_id = zone_key
         cond = snapshot.spaces.get(secondary.id)
-        if not cond or not cond.comfort.demands_heat(cond.current_temp):
+        if not cond or not cond.verified_demands_heat():
             if not candidate_emitters.get(secondary.id):
                 candidate_space_modes[secondary.id] = HvacMode.OFF
             explanations.append(
@@ -1265,12 +1266,19 @@ class DualFuelCoordinator:
             occupied = bool(s_data.get("occupied", True))
             raw_rec = s_data.get("recovery_mode", RecoveryMode.AUTO)
             rec_mode = raw_rec if isinstance(raw_rec, RecoveryMode) else RecoveryMode(str(raw_rec))
+            raw_conf_range = s_data.get("temp_confidence_range")
+            conf_range: tuple[float, float] | None = (
+                (float(raw_conf_range[0]), float(raw_conf_range[1]))
+                if isinstance(raw_conf_range, tuple | list) and len(raw_conf_range) == 2
+                else None
+            )
             space_conditions[s_id] = SpaceCondition(
                 current_temp=current_temp,
                 comfort=comfort,
                 window_open=window_open,
                 occupied=occupied,
                 recovery_mode=rec_mode,
+                temp_confidence_range=conf_range,
             )
 
         snapshot = SystemSnapshot(

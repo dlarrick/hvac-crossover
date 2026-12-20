@@ -165,6 +165,12 @@ class Space:
 class SpaceCondition:
     """
     Dynamic snapshot of conditions and demand within a space at evaluation time.
+
+    Optional `temp_confidence_range` carries a directional uncertainty interval
+    `(t_low, t_high)` in °F (e.g. when a space's only reading comes from an `off`
+    exterior-wall mini-split thermistor). Heating recovery and shortfall logic
+    uses the conservative upper bound so unverified cold-soak bias does not
+    trigger spurious overrides.
     """
 
     current_temp: float
@@ -172,3 +178,28 @@ class SpaceCondition:
     window_open: bool = False
     occupied: bool = True
     recovery_mode: RecoveryMode = RecoveryMode.AUTO
+    temp_confidence_range: tuple[float, float] | None = None
+
+    def verified_heat_deficit(self) -> float:
+        """Conservative heating deficit (°F) accounting for upper temperature uncertainty."""
+        if self.temp_confidence_range is None:
+            return self.comfort.heat_deficit(self.current_temp)
+        t_low, t_high = self.temp_confidence_range
+        upper_temp = max(self.current_temp, float(t_low), float(t_high))
+        return self.comfort.heat_deficit(upper_temp)
+
+    def verified_demands_heat(self) -> bool:
+        """True if space has a verified heating deficit even at the upper confidence bound."""
+        return self.verified_heat_deficit() > 0.0
+
+    def verified_cool_deficit(self) -> float:
+        """Conservative cooling deficit (°F) accounting for lower temperature uncertainty."""
+        if self.temp_confidence_range is None:
+            return self.comfort.cool_deficit(self.current_temp)
+        t_low, t_high = self.temp_confidence_range
+        lower_temp = min(self.current_temp, float(t_low), float(t_high))
+        return self.comfort.cool_deficit(lower_temp)
+
+    def verified_demands_cool(self) -> bool:
+        """True if space has a verified cooling deficit even at the lower confidence bound."""
+        return self.verified_cool_deficit() > 0.0
