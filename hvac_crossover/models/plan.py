@@ -18,6 +18,7 @@ class SpaceDirective:
     explanation: str = ""
     supplemental_active: bool = False
     recovery_mode: RecoveryMode = RecoveryMode.AUTO
+    in_recovery: bool = False
 
 
 @dataclass

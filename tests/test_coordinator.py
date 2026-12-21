@@ -144,7 +144,9 @@ class TestDualFuelCoordinator(unittest.TestCase):
         self.assertEqual(plan.space_directives["primary_br"].action, HvacAction.HEATING)
         # Guest room is satisfied in deadband (63°F vs 60°F): action is idle
         self.assertEqual(plan.space_directives["guest_room"].action, HvacAction.IDLE)
-        self.assertEqual(plan.space_directives["guest_room"].explanation, "Mode: heat, Action: idle")
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "Idle (satisfied)")
+        # Normal economic heating spaces leave explanation empty
+        self.assertEqual(plan.space_directives["primary_br"].explanation, "")
         self.assertEqual(plan.producer_directives["odu1"].operational_mode, HvacMode.HEAT)
 
     def test_passive_ventilation_shuts_off_space(self):
@@ -403,7 +405,7 @@ class TestDualFuelCoordinator(unittest.TestCase):
             },
         )
         self.assertEqual(plan.space_directives["guest_room"].action, HvacAction.HEATING)
-        self.assertEqual(plan.space_directives["guest_room"].explanation, "Mode: heat, Action: heating")
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "")
 
         # 2. Heating: at 60.5°F with heat_to 60.0°F, cleared 0.5°F buffer -> IDLE
         plan = self.coordinator.evaluate_conditions(
@@ -417,7 +419,7 @@ class TestDualFuelCoordinator(unittest.TestCase):
             },
         )
         self.assertEqual(plan.space_directives["guest_room"].action, HvacAction.IDLE)
-        self.assertEqual(plan.space_directives["guest_room"].explanation, "Mode: heat, Action: idle")
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "Idle (satisfied)")
 
         # 3. Cooling: at 76.8°F with cool_to 77.0°F, within 0.5°F buffer -> COOLING
         plan = self.coordinator.evaluate_conditions(
@@ -431,7 +433,7 @@ class TestDualFuelCoordinator(unittest.TestCase):
             },
         )
         self.assertEqual(plan.space_directives["guest_room"].action, HvacAction.COOLING)
-        self.assertEqual(plan.space_directives["guest_room"].explanation, "Mode: cool, Action: cooling")
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "")
 
         # 4. Cooling: at 76.5°F with cool_to 77.0°F, cleared 0.5°F buffer -> IDLE
         plan = self.coordinator.evaluate_conditions(
@@ -445,21 +447,21 @@ class TestDualFuelCoordinator(unittest.TestCase):
             },
         )
         self.assertEqual(plan.space_directives["guest_room"].action, HvacAction.IDLE)
-        self.assertEqual(plan.space_directives["guest_room"].explanation, "Mode: cool, Action: idle")
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "Idle (satisfied)")
 
     def test_diagnostics_populates_space_crossover_temps(self):
         """
         Diagnostics.space_crossover_temps is populated per dual-fuel space
-        (even when idle/satisfied) and scales with space load.
+        (even when idle/satisfied) and scales with space load & head capacity.
         """
         plan = self.coordinator.evaluate_conditions(
             outdoor_temp=45.0,
             tariffs=self.tariffs,
             spaces={
-                "loft": {"current": 70.0, "heat_to": 68.0},  # satisfied, 400 sqft
+                "loft": {"current": 70.0, "heat_to": 68.0},  # satisfied, 400 sqft, env=3
                 "primary_br": {"current": 70.0, "heat_to": 68.0},  # satisfied, 250 sqft
                 "guest_room": {"current": 70.0, "heat_to": 68.0},  # satisfied, 200 sqft
-                "first_floor": {"current": 70.0, "heat_to": 68.0},  # satisfied, large
+                "first_floor": {"current": 70.0, "heat_to": 68.0},  # satisfied, 800 sqft, dual-head
             },
         )
         xovers = plan.diagnostics.space_crossover_temps
@@ -467,10 +469,11 @@ class TestDualFuelCoordinator(unittest.TestCase):
         self.assertIn("primary_br", xovers)
         self.assertIn("guest_room", xovers)
         self.assertIn("first_floor", xovers)
-        # Smaller spaces have higher boiler short-cycling penalties -> lower crossover temp
+        # Smallest space (guest_room) has heaviest solo boiler short-cycling -> lowest crossover;
+        # poorly insulated single-head loft runs highest HP load -> highest crossover
+        self.assertLess(xovers["guest_room"], xovers["first_floor"])
         self.assertLess(xovers["guest_room"], xovers["primary_br"])
         self.assertLess(xovers["primary_br"], xovers["loft"])
-        self.assertLess(xovers["loft"], xovers["first_floor"])
 
         # System-wide economic_crossover_temp is the ua_factor-weighted average
         expected_weighted = sum(xovers[s.id] * s.ua_factor for s in self.topology.spaces if s.id in xovers) / sum(
@@ -478,18 +481,106 @@ class TestDualFuelCoordinator(unittest.TestCase):
         )
         self.assertAlmostEqual(plan.diagnostics.economic_crossover_temp, round(expected_weighted, 1), places=1)
 
-        # If first_floor is OFF (heat_to=None), it is excluded from the active weighted average
-        plan_no_ff = self.coordinator.evaluate_conditions(
+        # If loft (highest instantaneous crossover) is OFF (heat_to=None), it is excluded from active weighted average
+        plan_no_loft = self.coordinator.evaluate_conditions(
             outdoor_temp=45.0,
             tariffs=self.tariffs,
             spaces={
-                "loft": {"current": 70.0, "heat_to": 68.0},
+                "loft": {"current": 70.0},  # heat_to=None (OFF)
                 "primary_br": {"current": 70.0, "heat_to": 68.0},
                 "guest_room": {"current": 70.0, "heat_to": 68.0},
-                "first_floor": {"current": 70.0},  # heat_to=None (OFF)
+                "first_floor": {"current": 70.0, "heat_to": 68.0},
             },
         )
-        self.assertLess(plan_no_ff.diagnostics.economic_crossover_temp, plan.diagnostics.economic_crossover_temp)
+        self.assertLess(plan_no_loft.diagnostics.economic_crossover_temp, plan.diagnostics.economic_crossover_temp)
+
+    def test_instantaneous_crossover_matches_live_boiler_coalition_and_pullup(self):
+        """Option 1A: when a space chooses boiler on economics (due to pull-up load +
+        multi-zone coalition), its instantaneous crossover temp must be >= outdoor_temp,
+        and pithy explanations stay empty on normal economic dispatch.
+        """
+        outdoor = 37.0
+        plan = self.coordinator.evaluate_conditions(
+            outdoor_temp=outdoor,
+            tariffs=self.tariffs,
+            spaces={
+                "first_floor": {"current": 67.5, "heat_to": 69.0},
+                "primary_br": {"current": 63.4, "heat_to": 66.0},
+                "guest_room": {"current": 62.6, "heat_to": 61.0},
+                "loft": {"current": 66.3, "heat_to": 56.0},
+            },
+        )
+        # Primary BR has a 2.6°F pull-up deficit -> physics-aligned in_recovery=True
+        self.assertTrue(plan.space_directives["primary_br"].in_recovery)
+        self.assertEqual(plan.diagnostics.system_phase, SystemPhase.SETBACK_RECOVERY)
+        # Idle spaces report pithy "Idle (satisfied)"
+        self.assertEqual(plan.space_directives["guest_room"].explanation, "Idle (satisfied)")
+        self.assertEqual(plan.space_directives["loft"].explanation, "Idle (satisfied)")
+        # Economic dispatch parity across an outdoor temp sweep (20°F..50°F):
+        # whenever boiler wins on economics, crossover >= outdoor; whenever HP wins, crossover <= outdoor.
+        for sweep_t in (20.0, 28.0, 34.0, 37.0, 42.0, 48.0):
+            sweep_plan = self.coordinator.evaluate_conditions(
+                outdoor_temp=sweep_t,
+                tariffs=self.tariffs,
+                spaces={
+                    "first_floor": {"current": 67.5, "heat_to": 69.0},
+                    "primary_br": {"current": 63.4, "heat_to": 66.0},
+                    "guest_room": {"current": 62.6, "heat_to": 61.0},
+                    "loft": {"current": 66.3, "heat_to": 56.0},
+                },
+            )
+            sx = sweep_plan.diagnostics.space_crossover_temps
+            for sid in ("first_floor", "primary_br"):
+                s_dir = sweep_plan.space_directives[sid]
+                if s_dir.explanation != "":
+                    continue
+                if s_dir.active_producer_id == "alta150":
+                    self.assertGreaterEqual(sx[sid], sweep_t - 0.1)
+                elif s_dir.active_producer_id in ("odu1", "odu2"):
+                    self.assertLessEqual(sx[sid], sweep_t + 0.1)
+
+    def test_pithy_override_explanations_for_unusual_circumstances(self):
+        """Verify pithy unusual-circumstance explanations (window, rapid recovery, outage, lockout)."""
+        # 1. Window open
+        plan_win = self.coordinator.evaluate_conditions(
+            outdoor_temp=45.0,
+            tariffs=self.tariffs,
+            spaces={"loft": {"current": 65.0, "heat_to": 68.0, "window_open": True}},
+        )
+        self.assertEqual(plan_win.space_directives["loft"].explanation, "Paused (window open)")
+
+        # 2. Rapid recovery
+        from hvac_crossover import RecoveryMode
+
+        plan_rapid = self.coordinator.evaluate_conditions(
+            outdoor_temp=45.0,
+            tariffs=self.tariffs,
+            spaces={
+                "first_floor": {
+                    "current": 65.0,
+                    "heat_to": 68.0,
+                    "recovery_mode": RecoveryMode.RAPID_ALL_SOURCES,
+                }
+            },
+        )
+        self.assertEqual(plan_rapid.space_directives["first_floor"].explanation, "Rapid recovery")
+        self.assertTrue(plan_rapid.space_directives["first_floor"].in_recovery)
+
+        # 3. Outdoor temp unavailable
+        plan_out = self.coordinator.evaluate_conditions(
+            outdoor_temp=None,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 65.0, "heat_to": 68.0}},
+        )
+        self.assertEqual(plan_out.space_directives["first_floor"].explanation, "Outdoor temp unavailable")
+
+        # 4. HP cold lockout (below -13 + 5 = -8°F)
+        plan_cold = self.coordinator.evaluate_conditions(
+            outdoor_temp=-12.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 67.8, "heat_to": 68.0}},
+        )
+        self.assertEqual(plan_cold.space_directives["first_floor"].explanation, "HP cold lockout")
 
     def test_outdoor_temp_unavailable_fails_safe_to_boiler(self):
         """
