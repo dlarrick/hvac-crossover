@@ -7,7 +7,15 @@ from .engines.arbitrator import ArbitratorEngine
 from .engines.economics import EconomicsEngine
 from .engines.recovery import RecoveryEngine
 from .models.delivery import DeliveryUnit, HydronicEmitter, MiniSplitHead
-from .models.enums import BoilerResetMode, HvacAction, HvacMode, ProducerType, RecoveryMode, SharedBoilerRole
+from .models.enums import (
+    BoilerResetMode,
+    HvacAction,
+    HvacMode,
+    ProducerType,
+    RecoveryMode,
+    SharedBoilerRole,
+    SystemPhase,
+)
 from .models.plan import Diagnostics, DispatchPlan, ProducerDirective, SpaceDirective
 from .models.producers import InverterHeatPumpProducer, ModulatingBoilerProducer
 from .models.snapshot import SystemSnapshot
@@ -88,25 +96,14 @@ class DualFuelCoordinator:
         actively_calling_heat_ids: set[str] = set()
         space_losses: dict[str, float] = {}
         space_required_rates: dict[str, float] = {}
+        space_pullups: dict[str, float] = {}
+        space_indoor_temps: dict[str, float] = {}
+        space_override_reasons: dict[str, str] = {}
 
         for space in self.topology.spaces:
             cond = snapshot.spaces.get(space.id)
-            indoor_ref = 68.0
-            if cond is not None:
-                if cond.comfort.heat_to is not None:
-                    indoor_ref = cond.comfort.heat_to
-                else:
-                    indoor_ref = cond.current_temp
-            space_xover = self.economics.compute_space_crossover_temperature(
-                space=space,
-                tariffs=snapshot.tariffs,
-                topology=self.topology,
-                indoor_temp_f=indoor_ref,
-                telemetry=snapshot.telemetry,
-                part_load=True,
-            )
-            if space_xover is not None:
-                space_crossover_temps[space.id] = space_xover
+            indoor_ref = cond.current_temp if cond is not None else 68.0
+            space_indoor_temps[space.id] = indoor_ref
             if not cond:
                 candidate_space_modes[space.id] = HvacMode.OFF
                 candidate_emitters[space.id] = []
@@ -118,6 +115,7 @@ class DualFuelCoordinator:
                 candidate_space_modes[space.id] = HvacMode.OFF
                 candidate_emitters[space.id] = []
                 target_temps[space.id] = None
+                space_override_reasons[space.id] = "Paused (window open)"
                 explanations.append(f"Space '{space.name}' delivery units turned OFF due to open window/skylight.")
                 continue
 
@@ -156,19 +154,25 @@ class DualFuelCoordinator:
                     q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
                     deficit = cond.verified_heat_deficit()
                     horizon = max(0.25, self.config.recovery_horizon_hours)
-                    q_req = q_loss + (space.thermal_capacitance_btu_per_f * deficit / horizon)
+                    pullup_btu = space.thermal_capacitance_btu_per_f * deficit / horizon
+                    q_req = q_loss + pullup_btu
                     space_losses[space.id] = q_loss
+                    space_pullups[space.id] = pullup_btu
                     space_required_rates[space.id] = q_req
                 else:
                     space_losses[space.id] = 0.0
+                    space_pullups[space.id] = 0.0
                     space_required_rates[space.id] = 0.0
 
         odu_load_fractions: dict[str, float] = {}
+        capacity_peer_ids: set[str] = set()
+        coalition_spaces_by_boiler: dict[str, list[Space]] = {}
         if outdoor_unavailable:
             explanations.append(
                 "Outdoor temperature unavailable; failing safe to non-ambient-limited heating where available."
             )
             for space in heating_spaces:
+                space_override_reasons[space.id] = "Outdoor temp unavailable"
                 non_hp_emitters = [
                     e
                     for e in space.emitters
@@ -224,6 +228,7 @@ class DualFuelCoordinator:
                 space_required_rates=space_required_rates,
                 space_hp_load_fractions=space_hp_load_fractions,
                 odu_load_fractions=odu_load_fractions,
+                out_coalition_spaces=coalition_spaces_by_boiler,
             )
 
             # Identify shared boiler zones where an actively calling SECONDARY space
@@ -269,6 +274,7 @@ class DualFuelCoordinator:
                 if best_cost == float("inf"):
                     candidate_space_modes[space.id] = HvacMode.OFF
                     candidate_emitters[space.id] = []
+                    space_override_reasons[space.id] = "HP cold lockout"
                     explanations.append(
                         f"Space '{space.name}' heating unavailable: all delivery units locked out "
                         f"due to low outdoor temperature ({snapshot.outdoor_temp:.1f}°F)."
@@ -295,6 +301,7 @@ class DualFuelCoordinator:
                     all_viable = self._viable_heating_emitters_for_space(space, snapshot, actively_calling_heat_ids)
                     if all_viable:
                         selected_emitters = all_viable
+                        space_override_reasons[space.id] = "Rapid recovery"
                         explanations.append(
                             f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
                         )
@@ -314,6 +321,7 @@ class DualFuelCoordinator:
                         first_cost, first_eff = ranked_by_id.get(forced_shared_hydronics[0].id, (best_cost, best_eff))
                         space_costs[space.id] = round(first_cost, 2)
                         space_cops[space.id] = round(first_eff, 2)
+                        space_override_reasons[space.id] = "Supporting shared zone"
                         explanations.append(
                             f"Space '{space.name}' dispatched boiler-only on shared zone "
                             f"'{forced_shared_hydronics[0].zone_id}' to support secondary space with HP shortfall."
@@ -380,6 +388,11 @@ class DualFuelCoordinator:
                                     alt_cost, alt_eff = ranked_by_id.get(alt_emitters[0].id, (best_cost, best_eff))
                                     space_costs[space.id] = round(alt_cost, 2)
                                     space_cops[space.id] = round(alt_eff, 2)
+                                    space_override_reasons[space.id] = (
+                                        "HP capacity shortfall"
+                                        if winning_type is MiniSplitHead
+                                        else "Boiler capacity shortfall"
+                                    )
                                     explanations.append(
                                         f"Space '{space.name}' capacity shortfall on primary source "
                                         f"({sustained_cap:.0f} BTU/hr vs {q_loss:.0f} BTU/hr load, "
@@ -389,6 +402,11 @@ class DualFuelCoordinator:
                                     # Keep primary source active (allowing demand-ramp boilers to ramp!)
                                     # while supplementing with alternative heating sources.
                                     selected_emitters = list(selected_emitters) + alt_emitters
+                                    space_override_reasons[space.id] = (
+                                        "HP capacity shortfall"
+                                        if winning_type is MiniSplitHead
+                                        else "Boiler capacity shortfall"
+                                    )
                                     explanations.append(
                                         f"Space '{space.name}' capacity shortfall ({primary_cap:.0f} BTU/hr vs "
                                         f"{q_loss:.0f} BTU/hr load): engaging supplemental heating sources."
@@ -407,6 +425,7 @@ class DualFuelCoordinator:
                             if isinstance(prod, InverterHeatPumpProducer) and not prod.is_within_envelope(
                                 snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
                             ):
+                                space_override_reasons.setdefault(space.id, "HP cold lockout")
                                 effective_cutoff = prod.effective_min_temp_f(
                                     self.config.heat_pump_min_temp_safety_band_f
                                 )
@@ -442,10 +461,13 @@ class DualFuelCoordinator:
                 explanations=explanations,
                 load_fraction=space_hp_load_fractions.get(secondary.id),
                 odu_load_fractions=odu_load_fractions,
+                space_override_reasons=space_override_reasons,
             )
 
         # 5. Multi-Split ODU Mode Conflict Arbitration
         if self.config.enforce_odu_mode_locks:
+            pre_odu_modes = dict(candidate_space_modes)
+            pre_odu_emitters = {k: list(v) for k, v in candidate_emitters.items()}
             (
                 resolved_modes,
                 candidate_emitters,
@@ -459,8 +481,84 @@ class DualFuelCoordinator:
                 requested_boiler_zones=approved_boiler_zones,
             )
             explanations.extend(odu_explanations)
+            for sid in self.topology.spaces:
+                if resolved_modes.get(sid.id) != pre_odu_modes.get(sid.id) or candidate_emitters.get(
+                    sid.id
+                ) != pre_odu_emitters.get(sid.id):
+                    space_override_reasons.setdefault(sid.id, "ODU mode conflict")
         else:
             resolved_modes = candidate_space_modes
+
+        # 5B. Option 1A Instantaneous Per-Space Economic Crossover Temperatures
+        heating_space_ids = {s.id for s in heating_spaces}
+        odu_peer_space_ids_by_odu: dict[str, set[str]] = {}
+        if not outdoor_unavailable and heating_spaces:
+            for prod in self.topology.producers:
+                if not isinstance(prod, InverterHeatPumpProducer):
+                    continue
+                odu_spaces = [
+                    sp
+                    for sp in heating_spaces
+                    if any(isinstance(em, MiniSplitHead) and em.producer_id == prod.id for em in sp.emitters)
+                ]
+                if not odu_spaces:
+                    continue
+                calling_on_odu = [sp for sp in odu_spaces if sp.id in actively_calling_heat_ids]
+                peers = calling_on_odu if calling_on_odu else odu_spaces
+                odu_peer_space_ids_by_odu[prod.id] = {sp.id for sp in peers}
+
+        for space in self.topology.spaces:
+            in_heating = (not outdoor_unavailable) and (space.id in heating_space_ids)
+            sp_boiler_spaces: dict[str, list[Space]] = {}
+            sp_boiler_emitters: dict[str, list[HydronicEmitter]] = {}
+            sp_boiler_rts: dict[str, dict[str, float]] = {}
+
+            if in_heating and space.id in actively_calling_heat_ids:
+                space_mod_boiler_ids = {
+                    e.producer_id
+                    for e in space.emitters
+                    if isinstance(e, HydronicEmitter)
+                    and isinstance(self.topology.get_producer(e.producer_id), ModulatingBoilerProducer)
+                }
+                for b_id in space_mod_boiler_ids:
+                    coal = coalition_spaces_by_boiler.get(b_id) or []
+                    peers_for_boiler = list(coal) if any(sp.id == space.id for sp in coal) else list(coal) + [space]
+                    open_zones = {
+                        e.zone_id
+                        for sp in peers_for_boiler
+                        for e in sp.emitters
+                        if isinstance(e, HydronicEmitter) and e.producer_id == b_id
+                    }
+                    b_emitters, b_rts = self._collect_open_zone_emitters_and_temps(
+                        boiler_id=b_id,
+                        open_zone_ids=open_zones,
+                        snapshot=snapshot,
+                    )
+                    if b_emitters:
+                        sp_boiler_spaces[b_id] = peers_for_boiler
+                        sp_boiler_emitters[b_id] = b_emitters
+                        sp_boiler_rts[b_id] = b_rts
+
+            space_xover = self.economics.compute_space_crossover_temperature(
+                space=space,
+                tariffs=snapshot.tariffs,
+                topology=self.topology,
+                indoor_temp_f=space_indoor_temps.get(space.id, 68.0),
+                telemetry=snapshot.telemetry,
+                part_load=True,
+                pullup_btu=space_pullups.get(space.id, 0.0) if in_heating else 0.0,
+                space_pullups=space_pullups if in_heating else None,
+                space_indoor_temps=space_indoor_temps if in_heating else None,
+                hp_peer_space_ids=capacity_peer_ids if in_heating else None,
+                odu_peer_space_ids_by_odu=odu_peer_space_ids_by_odu if in_heating else None,
+                boiler_coalition_spaces=sp_boiler_spaces or None,
+                boiler_coalition_emitters=sp_boiler_emitters or None,
+                boiler_room_temps_by_zone=sp_boiler_rts or None,
+                boiler_call_minutes=snapshot.boiler_call_minutes if in_heating else None,
+                use_dynamic_hp_load_fraction=in_heating,
+            )
+            if space_xover is not None:
+                space_crossover_temps[space.id] = space_xover
 
         # 6. Build Space Directives
         for space in self.topology.spaces:
@@ -500,6 +598,24 @@ class DualFuelCoordinator:
                     active_emitter_types.add(type(e))
 
             is_supplemental = len(active_emitter_types) > 1
+            recovery_mode = cond.recovery_mode if cond else RecoveryMode.AUTO
+            deficit = cond.verified_heat_deficit() if cond else 0.0
+            q_loss = space_losses.get(space.id, 0.0)
+            q_req = space_required_rates.get(space.id, 0.0)
+            in_recovery = (action == HvacAction.HEATING) and (
+                recovery_mode == RecoveryMode.RAPID_ALL_SOURCES
+                or deficit >= self.config.recovery_delta_threshold_f
+                or (deficit >= 1.5 and q_req >= 1.5 * max(q_loss, 1.0))
+            )
+
+            # Pithy explanation: unusual circumstances & non-active states only
+            if action == HvacAction.PASSIVE_VENTILATION:
+                space_expl = "Paused (window open)"
+            elif action == HvacAction.IDLE:
+                space_expl = "Idle (satisfied)"
+            else:
+                space_expl = space_override_reasons.get(space.id, "")
+
             space_directives[space.id] = SpaceDirective(
                 space_id=space.id,
                 action=action,
@@ -507,10 +623,14 @@ class DualFuelCoordinator:
                 target_temp=target,
                 active_delivery_unit_ids=emitter_ids,
                 active_producer_id=active_producer_id,
-                explanation=f"Mode: {final_mode.value}, Action: {action.value}",
+                explanation=space_expl,
                 supplemental_active=is_supplemental,
-                recovery_mode=cond.recovery_mode if cond else RecoveryMode.AUTO,
+                recovery_mode=recovery_mode,
+                in_recovery=in_recovery,
             )
+
+        if system_phase == SystemPhase.PLATEAU_MAINTENANCE and any(d.in_recovery for d in space_directives.values()):
+            system_phase = SystemPhase.SETBACK_RECOVERY
 
         # 7. Build Producer Directives
         odu_operational_modes: dict[str, str] = {}
@@ -977,6 +1097,7 @@ class DualFuelCoordinator:
         space_required_rates: dict[str, float],
         space_hp_load_fractions: dict[str, float],
         odu_load_fractions: dict[str, float] | None = None,
+        out_coalition_spaces: dict[str, list[Space]] | None = None,
     ) -> dict[str, dict[str, tuple[float, float]]]:
         """
         Solves multi-zone modulating boiler interdependence via top-down fixed-point pruning.
@@ -1081,6 +1202,8 @@ class DualFuelCoordinator:
                     break
                 coalition = next_coalition
 
+            if out_coalition_spaces is not None:
+                out_coalition_spaces[boiler.id] = list(coalition)
             for s in coalition:
                 result.setdefault(s.id, {})[boiler.id] = (final_cost, final_eff)
 
@@ -1140,6 +1263,7 @@ class DualFuelCoordinator:
         explanations: list[str],
         load_fraction: float | None = None,
         odu_load_fractions: dict[str, float] | None = None,
+        space_override_reasons: dict[str, str] | None = None,
     ) -> None:
         """
         Decide and apply alternative heating emitter fallback for a secondary space
@@ -1228,6 +1352,8 @@ class DualFuelCoordinator:
             candidate_space_modes[secondary.id] = HvacMode.HEAT
             space_costs[secondary.id] = round(best_cost, 2)
             space_cops[secondary.id] = round(best_eff, 2)
+            if space_override_reasons is not None:
+                space_override_reasons[secondary.id] = "Shared boiler unavailable"
             explanations.append(
                 f"Shared hydronic zone '{zone_id}' call cancelled: Primary space '{primary_name}' "
                 f"is satisfied / not calling. Secondary space '{secondary.name}' falling back to "
@@ -1236,6 +1362,8 @@ class DualFuelCoordinator:
         else:
             if not candidate_emitters.get(secondary.id):
                 candidate_space_modes[secondary.id] = HvacMode.OFF
+            if space_override_reasons is not None:
+                space_override_reasons[secondary.id] = "Shared boiler unavailable"
             explanations.append(
                 f"Shared hydronic zone '{zone_id}' call cancelled: Primary space '{primary_name}' "
                 f"is satisfied / not calling. Secondary space '{secondary.name}' heating unavailable "

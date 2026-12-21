@@ -91,12 +91,28 @@ class EconomicsEngine:
         telemetry: dict[str, Any] | None = None,
         part_load: bool = True,
         temp_bounds: tuple[float, float] = (-15.0, 65.0),
+        *,
+        pullup_btu: float = 0.0,
+        space_pullups: dict[str, float] | None = None,
+        space_indoor_temps: dict[str, float] | None = None,
+        hp_peer_space_ids: set[str] | None = None,
+        odu_peer_space_ids_by_odu: dict[str, set[str]] | None = None,
+        boiler_coalition_spaces: dict[str, list[Space]] | None = None,
+        boiler_coalition_emitters: dict[str, list[HydronicEmitter]] | None = None,
+        boiler_room_temps_by_zone: dict[str, dict[str, float]] | None = None,
+        boiler_call_minutes: dict[str, float] | None = None,
+        use_dynamic_hp_load_fraction: bool = False,
     ) -> float | None:
         """
         Finds the outdoor ambient temperature where a specific space's best heat pump
         emitter and best fuel-burning emitter have equal delivered $/MMBtu, accounting
         for space heat loss (load_btu), boiler short-cycling derates, emitter return
         water temperature estimates, and mini-split line-loss derates.
+
+        When live-context parameters (`pullup_btu`, `boiler_coalition_spaces`,
+        `odu_peer_space_ids_by_odu`, `use_dynamic_hp_load_fraction`) are supplied by
+        the coordinator, computes the *actual instantaneous* crossover temperature
+        under current pull-up load, boiler coalition, and ODU load-sharing conditions.
         """
         hp_emitters: list[DeliveryUnit] = []
         fuel_emitters: list[DeliveryUnit] = []
@@ -117,32 +133,68 @@ class EconomicsEngine:
         if all(s.id != space.id for s in eval_spaces):
             eval_spaces.append(space)
 
+        def _space_req_btu(sp: Space, temp_f: float) -> float:
+            sp_indoor = space_indoor_temps.get(sp.id, indoor_temp_f) if space_indoor_temps else indoor_temp_f
+            sp_pull = (
+                space_pullups.get(sp.id, 0.0)
+                if space_pullups is not None
+                else (pullup_btu if sp.id == space.id else 0.0)
+            )
+            return sp.estimated_heat_loss_btu_per_hr(sp_indoor, temp_f) + max(0.0, sp_pull)
+
+        def _space_hp_cap_btu(temp_f: float) -> float:
+            peer_ids = (
+                (hp_peer_space_ids | {space.id}) if hp_peer_space_ids is not None else {s.id for s in eval_spaces}
+            )
+            odu_nom_totals: dict[str, float] = {}
+            for sp in eval_spaces:
+                if sp.id not in peer_ids:
+                    continue
+                for em in sp.emitters:
+                    if isinstance(em, MiniSplitHead) and em.producer_id in target_odu_ids:
+                        odu_nom_totals[em.producer_id] = odu_nom_totals.get(em.producer_id, 0.0) + max(
+                            0.0, em.nominal_btu
+                        )
+            total_cap = 0.0
+            for em in hp_emitters:
+                prod = topology.get_producer(em.producer_id)
+                if not isinstance(prod, InverterHeatPumpProducer):
+                    continue
+                odu_cap = prod.max_capacity_at(max(temp_f, prod.min_operational_temp_f))
+                head_nom = max(0.0, getattr(em, "nominal_btu", 12000.0))
+                odu_tot = odu_nom_totals.get(em.producer_id, head_nom)
+                if odu_tot > 0.0:
+                    total_cap += min(head_nom, odu_cap * (head_nom / odu_tot))
+            return total_cap
+
         def cost_diff(temp_f: float) -> float | None:
-            load_btu = space.estimated_heat_loss_btu_per_hr(indoor_temp_f, temp_f)
+            load_btu = _space_req_btu(space, temp_f)
 
             hp_tel = dict(telemetry) if telemetry else {}
             hp_tel.pop("odu_load_fractions", None)
             if part_load:
-                # Build symmetric per-ODU plateau load fractions across all spaces sharing
-                # each multi-head ODU so mild-weather low-load inverter cycling matches fossil
-                # duty-cycle losses without artificially starving a small room solo on a large ODU.
+                # Build per-ODU load fractions across peer spaces sharing each multi-head ODU.
                 odu_loads_btu: dict[str, float] = {oid: 0.0 for oid in target_odu_ids}
-                for sp in eval_spaces:
-                    sp_hps = [
-                        em
-                        for em in sp.emitters
-                        if isinstance(topology.get_producer(em.producer_id), InverterHeatPumpProducer)
-                    ]
-                    if not sp_hps or not any(em.producer_id in target_odu_ids for em in sp_hps):
-                        continue
-                    sp_load = sp.estimated_heat_loss_btu_per_hr(indoor_temp_f, temp_f)
-                    tot_nom = sum(max(1.0, getattr(em, "nominal_btu", 12000.0)) for em in sp_hps)
-                    for em in sp_hps:
-                        if em.producer_id not in target_odu_ids:
+                for oid in target_odu_ids:
+                    peer_set = odu_peer_space_ids_by_odu.get(oid) if odu_peer_space_ids_by_odu is not None else None
+                    for sp in eval_spaces:
+                        if peer_set is not None and sp.id not in peer_set:
                             continue
-                        head_nom = max(1.0, getattr(em, "nominal_btu", 12000.0))
-                        head_load = min(sp_load * (head_nom / tot_nom), head_nom)
-                        odu_loads_btu[em.producer_id] += head_load
+                        sp_hps = [
+                            em
+                            for em in sp.emitters
+                            if isinstance(topology.get_producer(em.producer_id), InverterHeatPumpProducer)
+                        ]
+                        if not sp_hps or not any(em.producer_id == oid for em in sp_hps):
+                            continue
+                        sp_load = _space_req_btu(sp, temp_f)
+                        tot_nom = sum(max(1.0, getattr(em, "nominal_btu", 12000.0)) for em in sp_hps)
+                        for em in sp_hps:
+                            if em.producer_id != oid:
+                                continue
+                            head_nom = max(1.0, getattr(em, "nominal_btu", 12000.0))
+                            head_load = min(sp_load * (head_nom / tot_nom), head_nom)
+                            odu_loads_btu[oid] += head_load
 
                 hp_odu_lfs: dict[str, float] = {}
                 for oid, total_odu_load in odu_loads_btu.items():
@@ -154,7 +206,12 @@ class EconomicsEngine:
                             hp_odu_lfs[oid] = min(1.0, total_odu_load / odu_cap)
                 if hp_odu_lfs:
                     hp_tel["odu_load_fractions"] = hp_odu_lfs
-            hp_lf = 0.35 if part_load else 1.0
+
+            if use_dynamic_hp_load_fraction and part_load:
+                sp_hp_cap = _space_hp_cap_btu(temp_f)
+                hp_lf = min(1.0, load_btu / sp_hp_cap) if sp_hp_cap > 0.0 else 1.0
+            else:
+                hp_lf = 0.35 if part_load else 1.0
             eval_load_btu = load_btu if part_load else None
 
             hp_cost = min(
@@ -174,12 +231,39 @@ class EconomicsEngine:
 
             fuel_costs: list[float] = []
             for e in fuel_emitters:
+                prod = topology.get_producer(e.producer_id)
+                if (
+                    part_load
+                    and isinstance(e, HydronicEmitter)
+                    and isinstance(prod, ModulatingBoilerProducer)
+                    and boiler_coalition_spaces
+                    and e.producer_id in boiler_coalition_spaces
+                    and boiler_coalition_emitters
+                    and e.producer_id in boiler_coalition_emitters
+                ):
+                    coal_spaces = boiler_coalition_spaces[e.producer_id]
+                    coal_emitters = boiler_coalition_emitters[e.producer_id]
+                    coal_rt = boiler_room_temps_by_zone.get(e.producer_id, {}) if boiler_room_temps_by_zone else {}
+                    call_mins = float(boiler_call_minutes.get(e.producer_id, 0.0)) if boiler_call_minutes else 0.0
+                    coal_load = sum(_space_req_btu(sp, temp_f) for sp in coal_spaces)
+                    b_state = prod.estimate_hydronic_state(
+                        active_emitters=coal_emitters,
+                        outdoor_temp_f=temp_f,
+                        room_temps_by_zone=coal_rt,
+                        call_minutes=call_mins,
+                        load_btu=coal_load,
+                    )
+                    fuel_costs.append(prod.cost_per_mmbtu_at_efficiency(tariffs, b_state.efficiency))
+                    continue
+
                 f_tel = dict(telemetry) if telemetry else {}
                 if isinstance(e, HydronicEmitter):
                     existing_rt = f_tel.get("room_temps_by_zone")
                     rt_map = dict(existing_rt) if isinstance(existing_rt, dict) else {}
                     rt_map.setdefault(e.zone_id, indoor_temp_f)
                     f_tel["room_temps_by_zone"] = rt_map
+                    if boiler_call_minutes and e.producer_id in boiler_call_minutes:
+                        f_tel["boiler_call_minutes"] = float(boiler_call_minutes[e.producer_id])
                 fuel_costs.append(
                     self.evaluate_delivery_unit_cost(
                         delivery_unit=e,
