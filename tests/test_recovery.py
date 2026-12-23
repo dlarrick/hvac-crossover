@@ -125,6 +125,16 @@ class TestRecoveryEngine(unittest.TestCase):
         s_m4 = Space(id="m4", name="M4", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=4)
         self.assertAlmostEqual(s_m4.thermal_capacitance_btu_per_f, air_mass * 28.0, places=2)
 
+        # Fractional thermal_mass linearly interpolates between anchors and clamps at [1.0, 5.0]
+        s_m35 = Space(id="m35", name="M3.5", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=3.5)
+        self.assertAlmostEqual(s_m35.thermal_capacitance_btu_per_f, air_mass * 21.0, places=2)
+        s_m45 = Space(id="m45", name="M4.5", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=4.5)
+        self.assertAlmostEqual(s_m45.thermal_capacitance_btu_per_f, air_mass * 38.0, places=2)
+        s_m_low = Space(id="m0", name="M0", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=0.2)
+        self.assertAlmostEqual(s_m_low.thermal_capacitance_btu_per_f, air_mass * 6.0, places=2)
+        s_m_hi = Space(id="m9", name="M9", floor_area_sqft=100.0, ceiling_height_ft=10.0, thermal_mass=7.5)
+        self.assertAlmostEqual(s_m_hi.thermal_capacitance_btu_per_f, air_mass * 48.0, places=2)
+
         # load_factor < 1.0 reduces gross heat loss but never shrinks physical thermal capacitance below 1.0x
         s_low_lf = Space(
             id="low_lf",

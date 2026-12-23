@@ -24,8 +24,29 @@ ENVELOPE_UA_ANCHORS: tuple[tuple[float, float], ...] = (
     (10.0, 0.06),  # Airtight Passive House (PHIUS/PHI, 0.6 ACH50 + ERV)
 )
 
+# Effective thermal capacitance multipliers over enclosed air mass (~0.018 BTU/(cuft-°F))
+THERMAL_MASS_ANCHORS: tuple[tuple[float, float], ...] = (
+    (1.0, 6.0),  # Lightweight & fast-changing (drywall/carpet)
+    (2.0, 10.0),  # Low
+    (3.0, 14.0),  # Average (wood/plaster)
+    (4.0, 28.0),  # High (heavy plaster/hardwood)
+    (5.0, 48.0),  # Heavy thermal mass (masonry/concrete slab)
+)
+
 # Conservative baseline internal heat gains (appliances, lighting, occupants)
 DEFAULT_INTERNAL_GAIN_BTU_PER_HR_SQFT: float = 1.0
+
+
+def _interpolate_anchors(value: float, anchors: tuple[tuple[float, float], ...]) -> float:
+    """Clamp `value` to the anchor domain and linearly interpolate between adjacent knots."""
+    lo_x, _ = anchors[0]
+    hi_x, hi_y = anchors[-1]
+    clamped = max(lo_x, min(hi_x, float(value)))
+    for (x0, y0), (x1, y1) in zip(anchors, anchors[1:]):
+        if clamped <= x1:
+            t = (clamped - x0) / (x1 - x0)
+            return y0 + t * (y1 - y0)
+    return hi_y
 
 
 @dataclass(frozen=True)
@@ -90,8 +111,8 @@ class Space:
     # Geometry & Thermal Mass
     floor_area_sqft: float = 300.0
     ceiling_height_ft: float = 9.0
-    envelope_score: float = 5.0  # 1 (uninsulated) to 10 (Passive House)
-    thermal_mass: int = 3  # 1 (very low) to 5 (very high)
+    envelope_score: float = 5.0  # 1.0 (uninsulated) to 10.0 (Passive House)
+    thermal_mass: float = 3.0  # 1.0 (very low) to 5.0 (very high), decimals supported
     load_factor: float = 1.0  # Heat-loss & coupled-mass multiplier (>1.0 for stack effect / stairwell)
 
     # Arbitration & Priority
@@ -109,36 +130,23 @@ class Space:
         derived from the 1-10 envelope_score using a non-linear piecewise curve
         anchored to Manual J / ASHRAE / PHIUS whole-house benchmarks.
         """
-        clamped = max(1.0, min(10.0, float(self.envelope_score)))
-        per_sqft = ENVELOPE_UA_ANCHORS[-1][1]
-        for (s0, u0), (s1, u1) in zip(ENVELOPE_UA_ANCHORS, ENVELOPE_UA_ANCHORS[1:]):
-            if clamped <= s1:
-                t = (clamped - s0) / (s1 - s0)
-                per_sqft = u0 + t * (u1 - u0)
-                break
-        return self.floor_area_sqft * per_sqft
+        return self.floor_area_sqft * _interpolate_anchors(self.envelope_score, ENVELOPE_UA_ANCHORS)
 
     @property
     def thermal_capacitance_btu_per_f(self) -> float:
         """
         Combined thermal storage mass (enclosed air + walls/framing/flooring)
-        derived from the 1-5 thermal_mass rating, scaled by `load_factor` to account
-        for thermally coupled stairwell/hallway structure. Used to calculate required
-        BTUs for setback recovery pull-up and capacity-shortfall rise rate.
+        derived from the 1.0-5.0 thermal_mass rating (piecewise-linearly interpolated),
+        scaled by `load_factor` to account for thermally coupled stairwell/hallway
+        structure. Used to calculate required BTUs for setback recovery pull-up and
+        capacity-shortfall rise rate.
         """
         # Air mass: ~0.018 BTU/cuft-°F
         air_mass = self.volume_cuft * 0.018
-        mass_multipliers = {
-            1: 6.0,
-            2: 10.0,
-            3: 14.0,
-            4: 28.0,
-            5: 48.0,
-        }
-        clamped = max(1, min(5, int(self.thermal_mass)))
+        multiplier = _interpolate_anchors(self.thermal_mass, THERMAL_MASS_ANCHORS)
         # Scale capacitance upward for thermally coupled stairwell/hallway mass (load_factor > 1.0),
         # without shrinking a sheltered interior room's own structural thermal mass below 1.0x.
-        return air_mass * mass_multipliers[clamped] * max(1.0, float(self.load_factor))
+        return air_mass * multiplier * max(1.0, float(self.load_factor))
 
     def estimated_heat_loss_btu_per_hr(
         self,
