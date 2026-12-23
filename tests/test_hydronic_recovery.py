@@ -1054,6 +1054,174 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
                 places=2,
             )
 
+    def test_plateau_buffer_space_joins_active_boiler_coalition_and_avoids_stranded_odu(self):
+        """A space maintaining plateau inside deadband_maintenance_buffer_f (e.g. 66.19 vs 66.0)
+        participates in the active boiler coalition and sees its true post-coalition solo ODU
+        short-cycling penalty rather than flip-flopping onto an otherwise-empty ODU."""
+        odu1 = InverterHeatPumpProducer(
+            id="odu1",
+            name="ODU1",
+            nominal_btu=28600.0,
+            cop_curve_full_load={47.0: 3.10, 17.0: 2.15, 5.0: 1.90, -13.0: 1.75},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.78},
+            min_operational_temp_f=-13.0,
+        )
+        odu2 = InverterHeatPumpProducer(
+            id="odu2",
+            name="ODU2",
+            nominal_btu=22000.0,
+            cop_curve_full_load={47.0: 3.11, 17.0: 1.94, 5.0: 2.00, -13.0: 2.15},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.76, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.87},
+            min_operational_temp_f=-13.0,
+        )
+        f1 = Space(
+            id="first_floor",
+            name="First Floor",
+            floor_area_sqft=800.0,
+            ceiling_height_ft=9.0,
+            envelope_score=6.25,
+            thermal_mass=4.5,
+            load_factor=1.35,
+            emitters=[
+                _first_floor_emitter(),
+                MiniSplitHead(id="f1_o1", producer_id="odu1", nominal_btu=15000.0),
+                MiniSplitHead(id="f1_o2", producer_id="odu2", nominal_btu=12000.0),
+            ],
+        )
+        pb = Space(
+            id="primary_bedroom",
+            name="Primary Bedroom",
+            floor_area_sqft=300.0,
+            ceiling_height_ft=8.0,
+            envelope_score=5.0,
+            thermal_mass=4.4,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[
+                _fintube_zone_emitter("pb_b", "z2", gpm=3.3),
+                MiniSplitHead(id="pb_o1", producer_id="odu1", nominal_btu=6000.0),
+            ],
+        )
+        gb = Space(
+            id="guest_bedroom",
+            name="Guest Bedroom",
+            floor_area_sqft=300.0,
+            ceiling_height_ft=8.0,
+            envelope_score=5.25,
+            thermal_mass=4.5,
+            load_factor=0.9,
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            emitters=[
+                HydronicEmitter(id="gb_b", producer_id="alta150", zone_id="z2"),
+                MiniSplitHead(id="gb_o2", producer_id="odu2", nominal_btu=6000.0),
+            ],
+        )
+        loft = Space(
+            id="loft",
+            name="Loft",
+            floor_area_sqft=600.0,
+            ceiling_height_ft=6.0,
+            envelope_score=6.25,
+            thermal_mass=4.05,
+            load_factor=0.8,
+            emitters=[
+                _fintube_zone_emitter("l_b", "z3", gpm=4.0),
+                MiniSplitHead(id="l_o1", producer_id="odu1", nominal_btu=12000.0),
+            ],
+        )
+        coord = DualFuelCoordinator(SystemTopology(producers=[self.boiler, odu1, odu2], spaces=[f1, pb, gb, loft]))
+        tariffs = TariffSchedule(elec_cost_per_kwh=0.31, gas_cost_per_therm=2.00)
+
+        for pb_temp in (65.5, 66.19):
+            plan = coord.evaluate_conditions(
+                outdoor_temp=36.0,
+                tariffs=tariffs,
+                spaces={
+                    "first_floor": {"current": 67.63, "heat_to": 69.0, "cool_to": 74.0},
+                    "primary_bedroom": {"current": pb_temp, "heat_to": 66.0, "cool_to": 76.0},
+                    "guest_bedroom": {"current": 63.8, "heat_to": 59.0, "cool_to": 80.0},
+                    "loft": {"current": 64.53, "heat_to": 60.0, "cool_to": 75.0},
+                },
+            )
+            self.assertEqual(plan.space_directives["first_floor"].active_producer_id, "alta150")
+            self.assertEqual(
+                plan.space_directives["primary_bedroom"].active_producer_id,
+                "alta150",
+                f"Primary Bedroom flipped to ODU1 at pb_temp={pb_temp}",
+            )
+            self.assertEqual(plan.space_directives["primary_bedroom"].active_delivery_unit_ids, ["pb_b"])
+
+    def test_secondary_space_in_plateau_buffer_falls_back_to_heat_pump_not_off(self):
+        """When PRIMARY is not calling a shared boiler zone, a SECONDARY space maintaining
+        plateau inside deadband_maintenance_buffer_f falls back to its mini-split rather than
+        shutting off with empty active_delivery_unit_ids."""
+        odu2 = InverterHeatPumpProducer(
+            id="odu2",
+            name="ODU2",
+            nominal_btu=22000.0,
+            cop_curve_full_load={47.0: 3.11, 17.0: 1.94, 5.0: 2.00, -13.0: 2.15},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.76, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.87},
+            min_operational_temp_f=-13.0,
+        )
+        pb = Space(
+            id="primary_bedroom",
+            name="Primary Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=5.0,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[_fintube_zone_emitter("pb_b", "z2", gpm=3.3)],
+        )
+        gb = Space(
+            id="guest_bedroom",
+            name="Guest Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=5.25,
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            emitters=[
+                HydronicEmitter(id="gb_b", producer_id="alta150", zone_id="z2"),
+                MiniSplitHead(id="gb_o2", producer_id="odu2", nominal_btu=6000.0),
+            ],
+        )
+        coord = DualFuelCoordinator(SystemTopology(producers=[self.boiler, odu2], spaces=[pb, gb]))
+        plan = coord.evaluate_conditions(
+            outdoor_temp=15.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.31, gas_cost_per_therm=2.00),
+            spaces={
+                "primary_bedroom": {"current": 69.0, "heat_to": 66.0, "cool_to": 76.0},
+                "guest_bedroom": {"current": 64.1, "heat_to": 64.0, "cool_to": 77.0},
+            },
+        )
+        gb_dir = plan.space_directives["guest_bedroom"]
+        self.assertEqual(gb_dir.active_producer_id, "odu2")
+        self.assertEqual(gb_dir.active_delivery_unit_ids, ["gb_o2"])
+        self.assertNotIn("z2", plan.producer_directives["alta150"].active_zones)
+
+    def test_degraded_confidence_range_does_not_falsely_activate_plateau_maintenance(self):
+        """A cold-soaked off mini-split whose upper confidence bound clears heat_to + buffer
+        must not report verified_maintains_heat()."""
+        from hvac_crossover import ComfortRange, SpaceCondition
+
+        degraded = SpaceCondition(
+            current_temp=63.0,
+            comfort=ComfortRange(heat_to=66.0, cool_to=75.0),
+            temp_confidence_range=(63.0, 67.5),
+        )
+        self.assertFalse(degraded.verified_maintains_heat(0.5))
+
+        healthy_plateau = SpaceCondition(
+            current_temp=66.2,
+            comfort=ComfortRange(heat_to=66.0, cool_to=75.0),
+        )
+        self.assertTrue(healthy_plateau.verified_maintains_heat(0.5))
+
+        healthy_satisfied = SpaceCondition(
+            current_temp=66.5,
+            comfort=ComfortRange(heat_to=66.0, cool_to=75.0),
+        )
+        self.assertFalse(healthy_satisfied.verified_maintains_heat(0.5))
+
 
 if __name__ == "__main__":
     unittest.main()
