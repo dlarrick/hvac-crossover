@@ -94,6 +94,7 @@ class DualFuelCoordinator:
         outdoor_unavailable = snapshot.outdoor_temp is None
         heating_spaces: list[Space] = []
         actively_calling_heat_ids: set[str] = set()
+        plateau_heating_ids: set[str] = set()
         space_losses: dict[str, float] = {}
         space_required_rates: dict[str, float] = {}
         space_pullups: dict[str, float] = {}
@@ -150,6 +151,8 @@ class DualFuelCoordinator:
                 heating_spaces.append(space)
                 if demands_heat_active:
                     actively_calling_heat_ids.add(space.id)
+                if demands_heat_active or cond.verified_maintains_heat(self.config.deadband_maintenance_buffer_f):
+                    plateau_heating_ids.add(space.id)
                 if snapshot.outdoor_temp is not None:
                     q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
                     deficit = cond.verified_heat_deficit()
@@ -215,7 +218,7 @@ class DualFuelCoordinator:
 
             odu_load_fractions = self._compute_odu_load_fractions(
                 heating_spaces=heating_spaces,
-                actively_calling_heat_ids=actively_calling_heat_ids,
+                actively_calling_heat_ids=plateau_heating_ids,
                 space_required_rates=space_required_rates,
                 outdoor_temp_f=snapshot.outdoor_temp,
             )
@@ -224,6 +227,7 @@ class DualFuelCoordinator:
             coalition_boiler_eval = self._evaluate_boiler_coalitions(
                 heating_spaces=heating_spaces,
                 actively_calling_heat_ids=actively_calling_heat_ids,
+                plateau_heating_ids=plateau_heating_ids,
                 snapshot=snapshot,
                 space_required_rates=space_required_rates,
                 space_hp_load_fractions=space_hp_load_fractions,
@@ -503,7 +507,7 @@ class DualFuelCoordinator:
                 ]
                 if not odu_spaces:
                     continue
-                calling_on_odu = [sp for sp in odu_spaces if sp.id in actively_calling_heat_ids]
+                calling_on_odu = [sp for sp in odu_spaces if sp.id in plateau_heating_ids]
                 peers = calling_on_odu if calling_on_odu else odu_spaces
                 odu_peer_space_ids_by_odu[prod.id] = {sp.id for sp in peers}
 
@@ -513,7 +517,7 @@ class DualFuelCoordinator:
             sp_boiler_emitters: dict[str, list[HydronicEmitter]] = {}
             sp_boiler_rts: dict[str, dict[str, float]] = {}
 
-            if in_heating and space.id in actively_calling_heat_ids:
+            if in_heating and space.id in plateau_heating_ids:
                 space_mod_boiler_ids = {
                     e.producer_id
                     for e in space.emitters
@@ -801,7 +805,7 @@ class DualFuelCoordinator:
         diagnostic_odu_load_fractions = (
             self._compute_odu_load_fractions(
                 heating_spaces=dispatched_hp_spaces,
-                actively_calling_heat_ids=actively_calling_heat_ids,
+                actively_calling_heat_ids=plateau_heating_ids,
                 space_required_rates=space_required_rates,
                 outdoor_temp_f=snapshot.outdoor_temp,
                 active_emitter_ids_by_space={
@@ -1098,6 +1102,7 @@ class DualFuelCoordinator:
         space_hp_load_fractions: dict[str, float],
         odu_load_fractions: dict[str, float] | None = None,
         out_coalition_spaces: dict[str, list[Space]] | None = None,
+        plateau_heating_ids: set[str] | None = None,
     ) -> dict[str, dict[str, tuple[float, float]]]:
         """
         Solves multi-zone modulating boiler interdependence via top-down fixed-point pruning.
@@ -1106,8 +1111,10 @@ class DualFuelCoordinator:
         """
         result: dict[str, dict[str, tuple[float, float]]] = {}
 
-        # Only actively calling spaces open zone valves and share boiler flow/load
-        active_spaces = [s for s in heating_spaces if s.id in actively_calling_heat_ids]
+        # Actively calling and plateau-maintaining spaces participate in boiler coalitions;
+        # SECONDARY shared-zone spaces still require their PRIMARY to be actively calling.
+        coalition_candidate_ids = plateau_heating_ids if plateau_heating_ids is not None else actively_calling_heat_ids
+        active_spaces = [s for s in heating_spaces if s.id in coalition_candidate_ids]
         if not active_spaces:
             return result
 
@@ -1127,31 +1134,6 @@ class DualFuelCoordinator:
 
             if not eligible:
                 continue
-
-            # Precompute each eligible space's best non-boiler (e.g. heat pump) cost
-            alt_tel = dict(snapshot.telemetry)
-            if odu_load_fractions:
-                alt_tel["odu_load_fractions"] = odu_load_fractions
-            alt_costs: dict[str, float] = {}
-            for s in eligible:
-                best_alt = float("inf")
-                for e in s.emitters:
-                    if e.producer_id == boiler.id:
-                        continue
-                    c, _ = self.economics.evaluate_delivery_unit_cost(
-                        delivery_unit=e,
-                        outdoor_temp_f=snapshot.outdoor_temp,
-                        tariffs=snapshot.tariffs,
-                        topology=self.topology,
-                        load_btu=space_required_rates[s.id],
-                        telemetry=alt_tel,
-                        part_load=True,
-                        safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
-                        load_fraction=space_hp_load_fractions[s.id],
-                    )
-                    if c < best_alt:
-                        best_alt = c
-                alt_costs[s.id] = best_alt
 
             coalition = list(eligible)
             call_mins = float(snapshot.boiler_call_minutes.get(boiler.id, 0.0))
@@ -1182,17 +1164,60 @@ class DualFuelCoordinator:
                 b_eff = b_state.efficiency
                 b_cost = boiler.cost_per_mmbtu_at_efficiency(snapshot.tariffs, b_eff)
 
-                # Prune spaces where alternative beats coalition cost, then cascade shared-zone
-                # pruning so any SECONDARY whose PRIMARY dropped out also leaves the coalition.
-                next_coalition = [s for s in coalition if b_cost <= alt_costs[s.id]]
+                # Evaluate each member's alternative (e.g. HP) cost using the ODU load fraction
+                # it would actually experience if it left the boiler coalition while remaining
+                # coalition members stayed on the boiler (monotone as coalition shrinks).
+                coalition_ids = {s.id for s in coalition}
+                non_coalition_active_ids = coalition_candidate_ids - coalition_ids
+
+                next_coalition: list[Space] = []
+                for s in coalition:
+                    leave_peer_ids = non_coalition_active_ids | {s.id}
+                    leave_spaces = [sp for sp in heating_spaces if sp.id in leave_peer_ids]
+                    leave_odu_lfs = (
+                        self._compute_odu_load_fractions(
+                            heating_spaces=leave_spaces,
+                            actively_calling_heat_ids=leave_peer_ids,
+                            space_required_rates=space_required_rates,
+                            outdoor_temp_f=snapshot.outdoor_temp,
+                        )
+                        if snapshot.outdoor_temp is not None
+                        else odu_load_fractions
+                    )
+                    alt_tel = dict(snapshot.telemetry)
+                    if leave_odu_lfs:
+                        alt_tel["odu_load_fractions"] = leave_odu_lfs
+                    best_alt = float("inf")
+                    for e in s.emitters:
+                        if e.producer_id == boiler.id:
+                            continue
+                        c, _ = self.economics.evaluate_delivery_unit_cost(
+                            delivery_unit=e,
+                            outdoor_temp_f=snapshot.outdoor_temp,
+                            tariffs=snapshot.tariffs,
+                            topology=self.topology,
+                            load_btu=space_required_rates[s.id],
+                            telemetry=alt_tel,
+                            part_load=True,
+                            safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
+                            load_fraction=space_hp_load_fractions[s.id],
+                        )
+                        if c < best_alt:
+                            best_alt = c
+                    if b_cost <= best_alt:
+                        next_coalition.append(s)
+
+                # Cascade shared-zone pruning so any SECONDARY whose PRIMARY dropped out
+                # also leaves the coalition.
                 next_ids = {s.id for s in next_coalition}
+                next_calling_ids = next_ids & actively_calling_heat_ids
                 next_coalition = [
                     s
                     for s in next_coalition
                     if any(
                         isinstance(e, HydronicEmitter)
                         and e.producer_id == boiler.id
-                        and self._is_hydronic_zone_available_for_coalition(s, e, next_ids)
+                        and self._is_hydronic_zone_available_for_coalition(s, e, next_calling_ids)
                         for e in s.emitters
                     )
                 ]
@@ -1271,7 +1296,7 @@ class DualFuelCoordinator:
         """
         boiler_id, zone_id = zone_key
         cond = snapshot.spaces.get(secondary.id)
-        if not cond or not cond.verified_demands_heat():
+        if not cond or not cond.verified_maintains_heat(self.config.deadband_maintenance_buffer_f):
             if not candidate_emitters.get(secondary.id):
                 candidate_space_modes[secondary.id] = HvacMode.OFF
             explanations.append(

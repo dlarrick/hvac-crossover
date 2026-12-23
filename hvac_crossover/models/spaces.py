@@ -200,6 +200,18 @@ class SpaceCondition:
         """True if space has a verified heating deficit even at the upper confidence bound."""
         return self.verified_heat_deficit() > 0.0
 
+    def verified_maintains_heat(self, buffer: float = 0.5) -> bool:
+        """True if space is actively heating or maintaining plateau inside `buffer`,
+        accounting for upper temperature uncertainty when degraded."""
+        if self.comfort.heat_to is None:
+            return False
+        if self.temp_confidence_range is None:
+            upper_temp = self.current_temp
+        else:
+            t_low, t_high = self.temp_confidence_range
+            upper_temp = max(self.current_temp, float(t_low), float(t_high))
+        return not self.comfort.is_satisfied_heating(upper_temp, buffer)
+
     def verified_cool_deficit(self) -> float:
         """Conservative cooling deficit (°F) accounting for lower temperature uncertainty."""
         if self.temp_confidence_range is None:
