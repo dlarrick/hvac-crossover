@@ -43,9 +43,13 @@ from .models import (
     SystemSnapshot,
     SystemTopology,
     TariffSchedule,
+    Telemetry,
+    project_mapping,
+    serialize_dataclass,
+    serialize_value,
 )
 
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 __all__ = [
     "CoordinatorConfig",
     "DualFuelCoordinator",
@@ -83,6 +87,10 @@ __all__ = [
     "Space",
     "SpaceCondition",
     "SystemSnapshot",
+    "Telemetry",
+    "serialize_value",
+    "serialize_dataclass",
+    "project_mapping",
     "SpaceDirective",
     "ProducerDirective",
     "Diagnostics",

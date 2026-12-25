@@ -3,40 +3,21 @@
 import unittest
 
 from hvac_crossover.engines.economics import EconomicsEngine
-from hvac_crossover.models.enums import FuelType, NetMeteringMode
+from hvac_crossover.models.enums import CondensingState, FuelType, NetMeteringMode
 from hvac_crossover.models.producers import (
     InverterHeatPumpProducer,
     ModulatingBoilerProducer,
 )
 from hvac_crossover.models.tariffs import TariffSchedule
+from tests.fixtures import make_cold_climate_hp, make_default_tariffs, make_mod_con_boiler
 
 
 class TestEconomicsEngine(unittest.TestCase):
     def setUp(self):
         self.economics = EconomicsEngine()
-        self.tariffs = TariffSchedule(
-            elec_cost_per_kwh=0.25,
-            gas_cost_per_therm=1.88,
-            solar_export_credit=0.05,
-            net_metering_mode=NetMeteringMode.ONE_TO_ONE,
-        )
-        self.odu1 = InverterHeatPumpProducer(
-            id="odu1",
-            name="Test Cold-Climate HP",
-            nominal_btu=24000.0,
-            cop_curve_full_load={47.0: 3.30, 17.0: 2.00, 5.0: 1.95, -13.0: 1.75},
-            cop_curve_part_load={47.0: 4.00, 17.0: 2.65, 5.0: 2.30},
-            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.748},
-            min_operational_temp_f=-13.0,
-        )
-        self.boiler = ModulatingBoilerProducer(
-            id="alta150",
-            name="Test Mod-Con Boiler",
-            nominal_btu=100000.0,
-            fuel_type=FuelType.NATURAL_GAS,
-            rated_afue=0.95,
-            turndown_ratio=7.5,
-        )
+        self.tariffs = make_default_tariffs()
+        self.odu1 = make_cold_climate_hp()
+        self.boiler = make_mod_con_boiler()
 
     def test_crossover_cop_derivation(self):
         # Rated AFUE 95% at $0.25/kWh and $1.88/therm -> COP* = 3.70
@@ -187,7 +168,7 @@ class TestEconomicsEngine(unittest.TestCase):
         )
         t_ret_single = boiler.estimate_return_temperature([z1_bb])
         self.assertAlmostEqual(t_ret_single, 154.2, places=1)
-        self.assertEqual(boiler.condensing_state(t_ret_single), "dry")
+        self.assertEqual(boiler.condensing_state(t_ret_single), CondensingState.DRY)
         self.assertAlmostEqual(boiler.efficiency_at(return_water_temp_f=t_ret_single), 0.865, places=3)
 
         # 2. Multi-zone baseboard call (3 zones active):
@@ -209,7 +190,7 @@ class TestEconomicsEngine(unittest.TestCase):
         )
         t_ret_rad = boiler.estimate_return_temperature([rad])
         self.assertAlmostEqual(t_ret_rad, 106.25, places=1)
-        self.assertEqual(boiler.condensing_state(t_ret_rad), "condensing")
+        self.assertEqual(boiler.condensing_state(t_ret_rad), CondensingState.CONDENSING)
         eff_rad = boiler.efficiency_at(return_water_temp_f=t_ret_rad)
         self.assertGreater(eff_rad, 0.925)
         self.assertLess(eff_rad, 0.940)

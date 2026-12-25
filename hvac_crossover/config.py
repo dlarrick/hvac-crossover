@@ -16,13 +16,7 @@ class CoordinatorConfig:
         2.0  # Deficit >= 2.0°F during ODU conflict -> allow fallback to boiler
     )
 
-    # Economic Switching Buffer (Hysteresis)
-    # E.g. 1.05 means heat pump cost ($/MMBtu) must be at least 5% cheaper than boiler
-    # to switch from boiler to heat pump, preventing flip-flopping right at the crossover line.
-    economic_switching_buffer: float = 1.05
-
     # Absolute Outdoor Temperature Safeguards
-    min_heat_pump_temp_f: float = -13.0  # Fallback minimum operational temperature if not specified on producer
     heat_pump_min_temp_safety_band_f: float = (
         5.0  # Configurable safety band in °F above operational envelope before lockout
     )
@@ -30,7 +24,6 @@ class CoordinatorConfig:
     # Operational Interlocks
     passive_ventilation_override: bool = True  # Open window/skylight forces space delivery units to OFF
     enforce_odu_mode_locks: bool = True  # Enforce single-refrigerant mode lock across heads on same ODU
-    short_cycling_protection: bool = True  # Apply burner cycling derate when load is below boiler min fire
 
     # Setpoint Plateau Maintenance
     # Degrees in °F inside comfort boundary where an inverter head maintains plateau rather than idling

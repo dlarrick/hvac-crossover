@@ -1,4 +1,4 @@
-"""Domain models and data structures for hybrid_hvac."""
+"""Domain models and data structures for hvac_crossover."""
 
 from .delivery import (
     HYDRONIC_EMITTER_CHARACTERISTICS,
@@ -38,7 +38,8 @@ from .producers import (
     ProducerProfileFactory,
     SteamBoilerProducer,
 )
-from .snapshot import SystemSnapshot
+from .serialization import project_mapping, serialize_dataclass, serialize_value
+from .snapshot import SystemSnapshot, Telemetry
 from .spaces import (
     ComfortRange,
     Space,
@@ -79,6 +80,10 @@ __all__ = [
     "Space",
     "SpaceCondition",
     "SystemSnapshot",
+    "Telemetry",
+    "serialize_value",
+    "serialize_dataclass",
+    "project_mapping",
     "SpaceDirective",
     "ProducerDirective",
     "Diagnostics",

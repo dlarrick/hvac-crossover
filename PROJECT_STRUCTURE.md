@@ -23,7 +23,8 @@ hvac-crossover/
 │   │   ├── enums.py                # HvacMode, HvacAction, SharedBoilerRole, ProducerType, etc.
 │   │   ├── plan.py                 # SpaceDirective, ProducerDirective, DispatchPlan, Diagnostics
 │   │   ├── producers.py            # Producer base & subclasses (Inverter HP, Mod-Con Boiler, Atmospheric Boiler, Steam Boiler, Furnace), ProducerProfileFactory
-│   │   ├── snapshot.py             # SystemSnapshot runtime input container
+│   │   ├── serialization.py        # Pure-Python dataclass serialization & declarative field-mapping helpers
+│   │   ├── snapshot.py             # SystemSnapshot runtime input container & Telemetry TypedDict
 │   │   ├── spaces.py               # Space, SpaceCondition, ComfortRange
 │   │   ├── tariffs.py              # TariffSchedule (electric, gas, propane, oil rate math)
 │   │   └── topology.py             # SystemTopology (graph of producers, emitters, spaces)
@@ -31,13 +32,15 @@ hvac-crossover/
 │       └── producers/
 │           └── generic/            # Cold-climate HP, standard HP, mod-con boiler, atmospheric boiler, steam boiler, furnace
 ├── tests/                          # Complete unit test suite
+│   ├── fixtures.py                 # Shared producer, tariff, and profile-path test factories
 │   ├── test_arbitrator.py          # ODU mode locking, shared-zone fallback arbitration
 │   ├── test_comfort_range.py       # Deadband, heating/cooling deficits, float logic
 │   ├── test_coordinator.py         # End-to-end evaluation pipeline dispatch tests
 │   ├── test_economics.py           # Marginal costs, efficiency curves, cycling deratings
 │   ├── test_generic_profiles.py    # Baseline profile validation and interpolation
 │   ├── test_hydronic_recovery.py   # Demand-ramp hydronics, hybrid zones, load-dependent COP, boiler coalitions, shortfall & rapid recovery
-│   └── test_recovery.py            # Setback recovery detection and thermal energy math
+│   ├── test_recovery.py            # Setback recovery detection and thermal energy math
+│   └── test_serialization.py       # Dataclass serialization, project_mapping, model .to_dict(), and TOU current_hour tests
 ├── pyproject.toml                  # Packaging and build specification (PEP 517/621)
 └── README.md                       # High-level overview and mathematical primer
 ```
