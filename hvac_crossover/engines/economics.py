@@ -352,8 +352,9 @@ class EconomicsEngine:
             hp_lf = 0.35 if ctx.part_load else 1.0
         eval_load_btu = load_btu if ctx.part_load else None
 
-        hp_cost = min(
-            self.evaluate_delivery_unit_cost(
+        hp_unit_costs: list[tuple[float, float]] = []
+        for e in ctx.hp_emitters:
+            c_unit = self.evaluate_delivery_unit_cost(
                 delivery_unit=e,
                 outdoor_temp_f=temp_f,
                 tariffs=ctx.tariffs,
@@ -364,8 +365,13 @@ class EconomicsEngine:
                 safety_band_f=-1000.0,
                 load_fraction=hp_lf,
             )[0]
-            for e in ctx.hp_emitters
-        )
+            if c_unit != float("inf"):
+                hp_unit_costs.append((c_unit, max(1.0, getattr(e, "nominal_btu", 12000.0))))
+        if not hp_unit_costs:
+            hp_cost = float("inf")
+        else:
+            tot_w = sum(w for _, w in hp_unit_costs)
+            hp_cost = sum(c * w for c, w in hp_unit_costs) / tot_w
 
         fuel_costs: list[float] = []
         for e in ctx.fuel_emitters:
@@ -383,13 +389,21 @@ class EconomicsEngine:
                 coal_emitters = ctx.boiler_coalition_emitters[e.producer_id]
                 coal_rt = ctx.boiler_room_temps_by_zone.get(e.producer_id, {}) if ctx.boiler_room_temps_by_zone else {}
                 call_mins = float(ctx.boiler_call_minutes.get(e.producer_id, 0.0)) if ctx.boiler_call_minutes else 0.0
-                coal_load = sum(ctx.space_req_btu(sp, temp_f) for sp in coal_spaces)
+                zone_loads: dict[str, float] = {}
+                for sp in coal_spaces:
+                    sp_req = ctx.space_req_btu(sp, temp_f)
+                    for sp_em in sp.emitters:
+                        if isinstance(sp_em, HydronicEmitter) and sp_em.producer_id == e.producer_id:
+                            zone_loads[sp_em.zone_id] = zone_loads.get(sp_em.zone_id, 0.0) + sp_req
+                            break
+                coal_load = sum(zone_loads.values())
                 b_state = prod.estimate_hydronic_state(
                     active_emitters=coal_emitters,
                     outdoor_temp_f=temp_f,
                     room_temps_by_zone=coal_rt,
                     call_minutes=call_mins,
                     load_btu=coal_load,
+                    zone_loads_btu=zone_loads,
                 )
                 fuel_costs.append(prod.cost_per_mmbtu_at_efficiency(ctx.tariffs, b_state.efficiency))
                 continue
@@ -541,12 +555,14 @@ class EconomicsEngine:
             if active_ems:
                 call_mins = extract_boiler_call_minutes(telemetry, producer.id)
                 room_temps = telemetry.get("room_temps_by_zone") if telemetry else None
+                zone_loads = telemetry.get("zone_loads_btu") if telemetry else None
                 state = producer.estimate_hydronic_state(
                     active_emitters=active_ems,
                     outdoor_temp_f=outdoor_temp_f,
                     room_temps_by_zone=room_temps if isinstance(room_temps, dict) else None,
                     call_minutes=call_mins,
                     load_btu=load_btu,
+                    zone_loads_btu=zone_loads if isinstance(zone_loads, dict) else None,
                 )
                 eff = state.efficiency
             else:

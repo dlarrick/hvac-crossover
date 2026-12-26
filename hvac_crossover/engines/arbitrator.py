@@ -299,9 +299,23 @@ class ArbitratorEngine:
                 continue
 
             approved_zones.discard(zone_key)
+            primary_maintaining = any(
+                p.id in space_conditions
+                and space_conditions[p.id].verified_maintains_heat(self.config.deadband_maintenance_buffer_f)
+                and (candidate_emitters is None or space_calls_zone(p))
+                for p in primaries
+            )
             primary_name = primaries[0].name if primaries else "Primary space"
             for secondary in secondaries:
                 if not space_calls_zone(secondary):
+                    continue
+                sec_calling = (
+                    secondary.id in space_conditions and space_conditions[secondary.id].verified_demands_heat()
+                )
+                if primary_maintaining and not sec_calling:
+                    # Both Primary and Secondary are idle inside the deadband maintenance buffer
+                    # while Primary holds this boiler zone; keep Secondary aligned to prevent
+                    # flip-flopping onto an alternative ODU on every thermostat off-cycle.
                     continue
                 if candidate_emitters is not None:
                     candidate_emitters[secondary.id] = [

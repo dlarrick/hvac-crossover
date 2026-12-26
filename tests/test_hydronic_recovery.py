@@ -344,9 +344,9 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         topo = SystemTopology(producers=[self.odu1, self.odu2, self.boiler], spaces=[z2_space, z3_space])
         coord = DualFuelCoordinator(topo)
 
-        # Solo call on s2 at 32.5°F (mild 1.5°F deficit): boiler short-cycles -> HP wins
+        # Solo call on s2 at 31.0°F (mild 1.5°F deficit): boiler short-cycles -> HP wins
         solo_plan = coord.evaluate_conditions(
-            outdoor_temp=32.5,
+            outdoor_temp=31.0,
             tariffs=self.tariffs,
             spaces={
                 "s2": {"current": 66.5, "heat_to": 68.0},
@@ -355,9 +355,9 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         )
         self.assertEqual(solo_plan.space_directives["s2"].active_delivery_unit_ids, ["h2"])
 
-        # Both s2 and s3 calling simultaneously at 32.5°F: coalition clears min-fire -> BOTH tip to boiler!
+        # Both s2 and s3 calling at 31.0°F: staggered overlap lifts E[Q_open|fire] & union duty -> BOTH tip to boiler!
         joint_plan = coord.evaluate_conditions(
-            outdoor_temp=32.5,
+            outdoor_temp=31.0,
             tariffs=self.tariffs,
             spaces={
                 "s2": {"current": 66.5, "heat_to": 68.0},
@@ -559,11 +559,11 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         coord = DualFuelCoordinator(topo)
 
         plan = coord.evaluate_conditions(
-            outdoor_temp=31.0,
+            outdoor_temp=34.0,
             tariffs=self.tariffs,
             spaces={
-                "p_z2": {"current": 67.5, "heat_to": 68.0},  # high COP HP -> pruned from coalition
-                "s_z2": {"current": 62.0, "heat_to": 68.0},  # wants z2, must cascade-prune!
+                "p_z2": {"current": 64.0, "heat_to": 68.0},  # high-COP HP saves more than s_z2 boiler gain -> H
+                "s_z2": {"current": 67.5, "heat_to": 68.0},  # wants z2, must cascade off z2 when p_z2 picks HP!
                 "loft_z3": {"current": 66.5, "heat_to": 68.0},  # solo short-cycles -> must stay on HP
             },
         )
@@ -571,6 +571,21 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         self.assertEqual(plan.space_directives["s_z2"].active_delivery_unit_ids, ["s_hp"])
         self.assertEqual(plan.space_directives["loft_z3"].active_delivery_unit_ids, ["l_hp"])
         self.assertEqual(plan.producer_directives["alta150"].active_zones, [])
+
+        # Conversely, when s_z2 carries a heavy recovery load whose boiler savings exceed p_z2's
+        # small HP advantage, joint whole-house optimization dispatches z2+z3 on boiler (cheaper total $/hr).
+        plan_joint = coord.evaluate_conditions(
+            outdoor_temp=31.0,
+            tariffs=self.tariffs,
+            spaces={
+                "p_z2": {"current": 67.5, "heat_to": 68.0},
+                "s_z2": {"current": 62.0, "heat_to": 68.0},
+                "loft_z3": {"current": 66.5, "heat_to": 68.0},
+            },
+        )
+        self.assertEqual(plan_joint.space_directives["p_z2"].active_delivery_unit_ids, ["p_bb"])
+        self.assertEqual(plan_joint.space_directives["s_z2"].active_delivery_unit_ids, ["s_bb"])
+        self.assertEqual(plan_joint.space_directives["loft_z3"].active_delivery_unit_ids, ["l_bb"])
 
     def test_secondary_hp_shortfall_forces_calling_primary_boiler_only(self):
         # Secondary space has tiny 2k HP head that cannot hold setpoint at 38°F (Q_loss > 2k),
@@ -634,10 +649,12 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         )
 
     def test_symmetric_low_load_short_cycling_and_mild_weather_guardrail(self):
-        # 1. Inverter HP low-load short-cycling derate below min_modulation_ratio (0.20)
+        # 1. Inverter HP mild-weather Carnot extension above 47°F + low-load short-cycling derate
+        self.assertAlmostEqual(self.odu1.cop_at(47.0, part_load=True), 4.00, places=2)
         cop_sweet = self.odu1.cop_at_load(52.0, load_fraction=0.25, odu_load_fraction=0.25)
         cop_cycling = self.odu1.cop_at_load(52.0, load_fraction=0.08, odu_load_fraction=0.06)
-        self.assertAlmostEqual(cop_sweet, 4.00, places=2)
+        self.assertGreater(cop_sweet, 4.00)
+        self.assertAlmostEqual(cop_sweet, self.odu1.cop_at(52.0, part_load=True), places=3)
         self.assertLess(cop_cycling, cop_sweet)
         self.assertGreater(cop_cycling, 2.75)
 
@@ -1221,6 +1238,265 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
             comfort=ComfortRange(heat_to=66.0, cool_to=75.0),
         )
         self.assertFalse(healthy_satisfied.verified_maintains_heat(0.5))
+
+    def test_multizone_boiler_duty_cycle_is_monotonic_when_adding_zone(self):
+        """Adding a second heating zone (z3) to an already-firing boiler (z1) must never reduce
+        hourly duty cycle or modeled boiler efficiency."""
+        z1 = _first_floor_emitter()
+        z3 = _fintube_zone_emitter("l_b", "z3", gpm=4.0)
+        st_z1 = self.boiler.estimate_hydronic_state(
+            active_emitters=[z1],
+            outdoor_temp_f=32.0,
+            room_temps_by_zone={"z1": 68.1},
+            call_minutes=25.0,
+            load_btu=8230.0,
+            zone_loads_btu={"z1": 8230.0},
+        )
+        st_z1_z3 = self.boiler.estimate_hydronic_state(
+            active_emitters=[z1, z3],
+            outdoor_temp_f=32.0,
+            room_temps_by_zone={"z1": 68.1, "z3": 64.97},
+            call_minutes=25.0,
+            load_btu=8230.0 + 2526.0,
+            zone_loads_btu={"z1": 8230.0, "z3": 2526.0},
+        )
+        self.assertGreaterEqual(st_z1_z3.efficiency, st_z1.efficiency)
+        self.assertFalse(st_z1_z3.short_cycling)
+
+    def test_diagnostics_emits_counterfactual_optimal_fossil_and_hp_rates(self):
+        """Diagnostics emits consistent space_optimal, fossil_baseline, and hp_baseline $/MMBtu rates."""
+        plan = self.coordinator.evaluate_conditions(
+            outdoor_temp=35.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 67.5, "heat_to": 68.0}},
+        )
+        diag = plan.diagnostics
+        self.assertIn("first_floor", diag.space_costs_per_mmbtu)
+        self.assertEqual(
+            diag.space_costs_per_mmbtu["first_floor"],
+            diag.space_optimal_costs_per_mmbtu["first_floor"],
+        )
+        self.assertIn("first_floor", diag.space_fossil_baseline_costs_per_mmbtu)
+        self.assertIn("first_floor", diag.space_hp_baseline_costs_per_mmbtu)
+
+        # Rapid recovery -> chosen cost strictly exceeds unconstrained optimal cost
+        plan_rr = self.coordinator.evaluate_conditions(
+            outdoor_temp=35.0,
+            tariffs=self.tariffs,
+            spaces={
+                "first_floor": {
+                    "current": 64.0,
+                    "heat_to": 68.0,
+                    "recovery_mode": RecoveryMode.RAPID_ALL_SOURCES,
+                }
+            },
+        )
+        self.assertGreater(
+            plan_rr.diagnostics.space_costs_per_mmbtu["first_floor"],
+            plan_rr.diagnostics.space_optimal_costs_per_mmbtu["first_floor"],
+        )
+
+        # Low-ambient HP lockout -> hp_baseline falls back to COP=1.0 electric resistance
+        plan_lock = self.coordinator.evaluate_conditions(
+            outdoor_temp=-15.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 67.5, "heat_to": 68.0}},
+        )
+        expected_res = round(self.tariffs.elec_cost_per_kwh / 0.0034121416, 4)
+        self.assertAlmostEqual(
+            plan_lock.diagnostics.space_hp_baseline_costs_per_mmbtu["first_floor"],
+            expected_res,
+            places=2,
+        )
+
+    def test_shared_zone_primary_firing_boiler_pulls_calling_secondary_into_zone(self):
+        """Physical shared-valve equivalence: when PRIMARY fires shared zone z2 on boiler,
+        a calling SECONDARY on z2 participates in z2 instead of running its mini-split
+        against open hot baseboards (both economically and under PRIMARY shortfall override)."""
+        odu1 = InverterHeatPumpProducer(
+            id="odu1",
+            name="ODU1",
+            nominal_btu=28600.0,
+            cop_curve_full_load={47.0: 3.10, 17.0: 2.15, 5.0: 1.90, -13.0: 1.75},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.65, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.78},
+            min_operational_temp_f=-13.0,
+        )
+        odu2 = InverterHeatPumpProducer(
+            id="odu2",
+            name="ODU2",
+            nominal_btu=22000.0,
+            cop_curve_full_load={47.0: 3.11, 17.0: 1.94, 5.0: 2.00, -13.0: 2.15},
+            cop_curve_part_load={47.0: 4.00, 17.0: 2.76, 5.0: 2.30},
+            capacity_derate_curve={47.0: 1.0, 17.0: 1.0, 5.0: 1.0, -13.0: 0.87},
+            min_operational_temp_f=-13.0,
+        )
+        # 1. Economic dispatch: at 0F hp_favored, pb prefers boiler; gb must join z2 (BB, never BH)
+        pb = Space(
+            id="primary_bedroom",
+            name="Primary Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=5.0,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[
+                _fintube_zone_emitter("pb_b", "z2", gpm=3.3),
+                MiniSplitHead(id="pb_o1", producer_id="odu1", nominal_btu=6000.0),
+            ],
+        )
+        gb = Space(
+            id="guest_bedroom",
+            name="Guest Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=5.25,
+            load_factor=0.9,
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            emitters=[
+                HydronicEmitter(id="gb_b", producer_id="alta150", zone_id="z2"),
+                MiniSplitHead(id="gb_o2", producer_id="odu2", nominal_btu=6000.0),
+            ],
+        )
+        coord = DualFuelCoordinator(SystemTopology(producers=[self.boiler, odu1, odu2], spaces=[pb, gb]))
+        plan = coord.evaluate_conditions(
+            outdoor_temp=0.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.18, gas_cost_per_therm=2.20),
+            spaces={
+                "primary_bedroom": {"current": 67.8, "heat_to": 68.0, "cool_to": 78.0},
+                "guest_bedroom": {"current": 67.8, "heat_to": 68.0, "cool_to": 78.0},
+            },
+            boiler_call_minutes={"alta150": 15.0},
+        )
+        self.assertEqual(plan.space_directives["primary_bedroom"].active_producer_id, "alta150")
+        self.assertEqual(plan.space_directives["guest_bedroom"].active_producer_id, "alta150")
+        self.assertEqual(plan.space_directives["guest_bedroom"].active_delivery_unit_ids, ["gb_b"])
+
+        # 2. PRIMARY shortfall override: drafty pb cannot hold temp on 6k head at 20F -> pb opens z2
+        #    and calling gb (whose own HP would have been fine) aligns to participate in z2!
+        pb_drafty = Space(
+            id="primary_bedroom",
+            name="Primary Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=1.0,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[
+                _fintube_zone_emitter("pb_b", "z2", gpm=3.3),
+                MiniSplitHead(id="pb_o1", producer_id="odu1", nominal_btu=6000.0),
+            ],
+        )
+        coord_sf = DualFuelCoordinator(SystemTopology(producers=[self.boiler, odu1, odu2], spaces=[pb_drafty, gb]))
+        plan_sf = coord_sf.evaluate_conditions(
+            outdoor_temp=20.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.18, gas_cost_per_therm=2.20),
+            spaces={
+                "primary_bedroom": {"current": 67.0, "heat_to": 68.0, "cool_to": 78.0},
+                "guest_bedroom": {"current": 67.8, "heat_to": 68.0, "cool_to": 78.0},
+            },
+            boiler_call_minutes={"alta150": 15.0},
+        )
+        self.assertEqual(plan_sf.space_directives["primary_bedroom"].active_producer_id, "alta150")
+        self.assertEqual(plan_sf.space_directives["guest_bedroom"].active_producer_id, "alta150")
+        self.assertEqual(plan_sf.space_directives["guest_bedroom"].active_delivery_unit_ids, ["gb_b"])
+
+    def test_staggered_mild_boiler_zones_trigger_min_fire_cycling(self):
+        """Under staggered mild-weather calls (low individual zone duties), expected open
+        radiation E[Q_open | firing] stays near single-zone output and triggers burner
+        min-fire short-cycling on a 7.5:1 Alta 150 instead of falsely summing total_q."""
+        z2 = _fintube_zone_emitter("pb_b", "z2", gpm=3.3)
+        z3 = _fintube_zone_emitter("l_b", "z3", gpm=4.0)
+        st_mild = self.boiler.estimate_hydronic_state(
+            active_emitters=[z2, z3],
+            outdoor_temp_f=55.0,
+            room_temps_by_zone={"z2": 67.8, "z3": 67.8},
+            call_minutes=15.0,
+            load_btu=2882.0,
+            zone_loads_btu={"z2": 1893.0, "z3": 989.0},
+        )
+        st_heavy = self.boiler.estimate_hydronic_state(
+            active_emitters=[z2, z3],
+            outdoor_temp_f=10.0,
+            room_temps_by_zone={"z2": 64.0, "z3": 64.0},
+            call_minutes=30.0,
+            load_btu=25000.0,
+            zone_loads_btu={"z2": 12500.0, "z3": 12500.0},
+        )
+        self.assertTrue(st_mild.short_cycling)
+        self.assertFalse(st_heavy.short_cycling)
+        self.assertLess(st_mild.efficiency, st_heavy.efficiency)
+
+    def test_adversarial_peer_cost_sync_zero_rate_lockout_and_shared_primary_shortfall(self):
+        """Regression tests for combined crossover+fusion adversarial review findings:
+        1. Unchanged peer space's space_costs_per_mmbtu updates when another space's
+           RAPID_ALL_SOURCES alters live boiler efficiency.
+        2. Zero/negative electric tariff during cold HP lockout emits 0.0 (not omitted).
+        3. PRIMARY supporting a SECONDARY HP shortfall keeps shared zone open AND still
+           supplements with its own viable HP if the shared zone alone cannot sustain PRIMARY.
+        """
+        # 1. Peer space cost sync when Loft RAPID_ALL_SOURCES opens z3 alongside First Floor z1
+        plan_rr = self.coordinator.evaluate_conditions(
+            outdoor_temp=42.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.26, gas_cost_per_therm=1.88),
+            spaces={
+                "first_floor": {"current": 64.0, "heat_to": 68.0},
+                "loft": {
+                    "current": 67.8,
+                    "heat_to": 68.0,
+                    "recovery_mode": RecoveryMode.RAPID_ALL_SOURCES,
+                },
+            },
+            boiler_call_minutes={"alta150": 15.0},
+        )
+        b_eff = plan_rr.producer_directives["alta150"].estimated_efficiency
+        self.assertIsNotNone(b_eff)
+        expected_b_cost = round(1.88 / (b_eff * 0.100), 4)
+        self.assertAlmostEqual(plan_rr.diagnostics.space_costs_per_mmbtu["first_floor"], expected_b_cost, places=3)
+
+        # 2. $0.00/kWh during low-ambient HP lockout emits 0.0 hp_baseline (never omitted)
+        plan_zero = self.coordinator.evaluate_conditions(
+            outdoor_temp=-15.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.0, gas_cost_per_therm=1.88),
+            spaces={"first_floor": {"current": 67.5, "heat_to": 68.0}},
+        )
+        self.assertIn("first_floor", plan_zero.diagnostics.space_hp_baseline_costs_per_mmbtu)
+        self.assertEqual(plan_zero.diagnostics.space_hp_baseline_costs_per_mmbtu["first_floor"], 0.0)
+
+        # 3. PRIMARY supporting SECONDARY HP shortfall AND stalling on its own baseboard gets [pb_b, pb_o1]
+        pb_cold = Space(
+            id="primary_bedroom",
+            name="Primary Bedroom",
+            floor_area_sqft=600.0,
+            envelope_score=1.0,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[
+                _fintube_zone_emitter("pb_b", "z2", gpm=3.3),
+                MiniSplitHead(id="pb_o1", producer_id="odu1", nominal_btu=15000.0),
+            ],
+        )
+        gb_cold = Space(
+            id="guest_bedroom",
+            name="Guest Bedroom",
+            floor_area_sqft=300.0,
+            envelope_score=1.5,
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            emitters=[
+                HydronicEmitter(id="gb_b", producer_id="alta150", zone_id="z2"),
+                MiniSplitHead(id="gb_o2", producer_id="odu2", nominal_btu=6000.0),
+            ],
+        )
+        coord_sf = DualFuelCoordinator(
+            SystemTopology(producers=[self.boiler, self.odu1, self.odu2], spaces=[pb_cold, gb_cold])
+        )
+        plan_sf = coord_sf.evaluate_conditions(
+            outdoor_temp=0.0,
+            tariffs=TariffSchedule(elec_cost_per_kwh=0.18, gas_cost_per_therm=2.20),
+            spaces={
+                "primary_bedroom": {"current": 65.0, "heat_to": 68.0},
+                "guest_bedroom": {"current": 65.0, "heat_to": 68.0},
+            },
+            boiler_call_minutes={"alta150": 0.0},
+        )
+        pb_units = set(plan_sf.space_directives["primary_bedroom"].active_delivery_unit_ids)
+        self.assertIn("pb_b", pb_units)
+        self.assertIn("pb_o1", pb_units)
+        self.assertIn("z2", plan_sf.producer_directives["alta150"].active_zones)
 
 
 if __name__ == "__main__":
