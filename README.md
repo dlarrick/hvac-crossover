@@ -68,6 +68,13 @@ print(f"Active Emitter: {directive.active_delivery_unit_id}")
 print(f"Economic Crossover Temp: {plan.diagnostics.economic_crossover_temp}°F")
 ```
 
+## Deep Dive: Why One Crossover Temperature Isn't Enough
+
+Computing a single economic crossover point from utility tariffs is easy—real buildings, equipment modulation curves, hydronic emitters, and schedules make the optimal decision move by 15–30°F under the exact same tariff (with simultaneous mixed-producer operation optimal in nearly 1 in 4 multi-zone scenarios).
+
+- Read the white paper: [Why a Single Economic Crossover Temperature Isn't Enough](docs/why_single_crossover_isnt_enough.md)
+- Browse all 1,082 verified dispatch scenarios: [Dispatch Matrix Visualization (PDF)](docs/dispatch_matrix_visualization.pdf)
+
 ## Development & Testing
 
 ```bash

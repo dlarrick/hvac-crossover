@@ -66,6 +66,9 @@ def _usable_hydronic_emitters(
     for emitter in space.emitters:
         if not isinstance(emitter, HydronicEmitter):
             continue
+        prod = topology.get_producer(emitter.producer_id)
+        if prod is None or prod.offline:
+            continue
         shared = topology.get_shared_hydronic_spaces(emitter.producer_id, emitter.zone_id)
         if len(shared) > 1 and space.shared_boiler_role == SharedBoilerRole.SECONDARY:
             primaries = [p for p in shared if p.shared_boiler_role == SharedBoilerRole.PRIMARY]
@@ -257,6 +260,7 @@ class ArbitratorEngine:
         topology: SystemTopology,
         space_conditions: dict[str, SpaceCondition],
         candidate_emitters: dict[str, list[str]] | None = None,
+        force_approved_zones: set[tuple[str, str]] | None = None,
     ) -> tuple[set[tuple[str, str]], list[tuple[Space, tuple[str, str], str]]]:
         """
         Arbitrates multiple spaces sharing the same boiler zone valve (e.g. Floor 2 Z2).
@@ -265,6 +269,7 @@ class ArbitratorEngine:
         """
         approved_zones = set(requested_boiler_zones)
         vetoed_secondaries: list[tuple[Space, tuple[str, str], str]] = []
+        forced = force_approved_zones or set()
 
         all_zones = {
             (d.producer_id, d.zone_id) for s in topology.spaces for d in s.emitters if isinstance(d, HydronicEmitter)
@@ -273,6 +278,8 @@ class ArbitratorEngine:
         for boiler_id, zone_id in all_zones:
             zone_key = (boiler_id, zone_id)
             if zone_key not in approved_zones:
+                continue
+            if zone_key in forced:
                 continue
             shared_spaces = topology.get_shared_hydronic_spaces(boiler_id, zone_id)
             if len(shared_spaces) <= 1:
@@ -299,9 +306,23 @@ class ArbitratorEngine:
                 continue
 
             approved_zones.discard(zone_key)
+            primary_maintaining = any(
+                p.id in space_conditions
+                and space_conditions[p.id].verified_maintains_heat(self.config.deadband_maintenance_buffer_f)
+                and (candidate_emitters is None or space_calls_zone(p))
+                for p in primaries
+            )
             primary_name = primaries[0].name if primaries else "Primary space"
             for secondary in secondaries:
                 if not space_calls_zone(secondary):
+                    continue
+                sec_calling = (
+                    secondary.id in space_conditions and space_conditions[secondary.id].verified_demands_heat()
+                )
+                if primary_maintaining and not sec_calling:
+                    # Both Primary and Secondary are idle inside the deadband maintenance buffer
+                    # while Primary holds this boiler zone; keep Secondary aligned to prevent
+                    # flip-flopping onto an alternative ODU on every thermostat off-cycle.
                     continue
                 if candidate_emitters is not None:
                     candidate_emitters[secondary.id] = [

@@ -36,11 +36,15 @@ hvac-crossover/
 │   ├── test_arbitrator.py          # ODU mode locking, shared-zone fallback arbitration
 │   ├── test_comfort_range.py       # Deadband, heating/cooling deficits, float logic
 │   ├── test_coordinator.py         # End-to-end evaluation pipeline dispatch tests
+│   ├── test_dispatch_matrix.py     # 1,082-cell first-principles multi-zone/tariff/reset/archetype/boundary matrix tests
 │   ├── test_economics.py           # Marginal costs, efficiency curves, cycling deratings
 │   ├── test_generic_profiles.py    # Baseline profile validation and interpolation
 │   ├── test_hydronic_recovery.py   # Demand-ramp hydronics, hybrid zones, load-dependent COP, boiler coalitions, shortfall & rapid recovery
 │   ├── test_recovery.py            # Setback recovery detection and thermal energy math
 │   └── test_serialization.py       # Dataclass serialization, project_mapping, model .to_dict(), and TOU current_hour tests
+├── docs/                           # Technical analysis & visual test artifacts
+│   ├── why_single_crossover_isnt_enough.md  # White paper on multi-dimensional crossover drivers & surprises
+│   └── dispatch_matrix_visualization.pdf    # 4-page color-coded visual map of all 1,082 dispatch matrix cells
 ├── pyproject.toml                  # Packaging and build specification (PEP 517/621)
 └── README.md                       # High-level overview and mathematical primer
 ```
@@ -53,7 +57,7 @@ hvac-crossover/
 The central orchestrator. When `evaluate()` or `evaluate_conditions()` is called, it executes the pipeline:
 1. **Phase Determination:** `RecoveryEngine` checks thermal deficits across spaces to select `SETBACK_RECOVERY` or `PLATEAU_MAINTENANCE`.
 2. **Demand & ODU Capacity Sharing:** Computes per-space heat loss (scaling gross envelope loss by `Space.load_factor` before subtracting internal gains), thermal capacitance (scaled by `max(1.0, load_factor)`), recovery heating rate, available ODU-shared heat pump capacity (`max_capacity_at()`), per-space inverter `load_fraction`, and per-ODU `odu_load_fractions` for load-interpolated & low-load short-cycling COP (`cop_at_load`).
-3. **Multi-Zone Boiler Coalition Evaluation:** Solves zone interdependence via top-down fixed-point pruning—evaluating eligible active hydronic zones jointly (primary-secondary bypass, continuous demand-ramp / ODR / fixed supply temp, hybrid element dissipation, and min-fire short-cycling) and cascading `PRIMARY` pruning to `SECONDARY` shared-zone spaces.
+3. **Joint System-Level Dispatch & Counterfactual Rates:** Finds the global minimum-total-$/hr valid assignment across active/plateau spaces (exact over valid $2^N$ combinations up to 1,024 states, coordinate-descent fallback above that)—coupling multi-zone boiler union duty cycles ($1 - \prod_z (1 - d_z)$), non-modulating furnace/boiler aggregate loads, post-assignment ODU & head load fractions, capacity-weighted multi-head HP blending, and shared-zone `PRIMARY`/`SECONDARY` constraints—while computing per-space counterfactual `space_optimal_costs_per_mmbtu`, `space_fossil_baseline_costs_per_mmbtu`, and `space_hp_baseline_costs_per_mmbtu` rates.
 4. **Candidate Selection, Capacity Shortfall & Comfort Lever:** Picks the winning emitter economically, applies true physical capacity-shortfall overrides (`min_progress_rate_f_per_hr`, including protecting calling `PRIMARY` spaces on shared zones as boiler-only when `SECONDARY` has an HP shortfall/lockout), or engages all viable heating sources when `RecoveryMode.RAPID_ALL_SOURCES` is requested.
 5. **Shared Hydronic Zone Arbitration:** `ArbitratorEngine` checks multi-space boiler zone couplings. If the primary space is satisfied or not calling, secondary spaces fall back to their next best viable emitter (e.g. mini-split) within safety limits.
 6. **ODU Mode Lock Arbitration:** `ArbitratorEngine` resolves opposing heat/cool demands across indoor heads sharing a single-refrigerant multi-split condenser.
