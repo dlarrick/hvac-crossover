@@ -65,6 +65,40 @@ def interpolate_points(
     return sorted_pts[-1][1]
 
 
+def _interpolate_cop_curve(
+    points: Mapping[float, float] | Sequence[tuple[float, float]],
+    outdoor_temp_f: float,
+    *,
+    condenser_temp_f: float = 100.0,
+    carnot_damping: float = 0.35,
+    max_extrap_temp_f: float = 65.0,
+    max_extrap_multiplier: float = 1.35,
+) -> float:
+    """Interpolate a heat-pump COP curve, with gentle damped Carnot extension above max rated temp.
+
+    AHRI/NEEP datasheets stop at 47°F because that is the highest standardized heating test bin,
+    not because COP stops improving in milder weather. Extending gently with shrinking Carnot lift
+    above `max_t` prevents modeled COP from artificially dropping above 47°F under low-load cycling,
+    while leaving all points at or below `max_t` untouched.
+    """
+    if not points:
+        return 0.0
+    items = points.items() if isinstance(points, Mapping) else points
+    sorted_pts = sorted(items, key=lambda item: item[0])
+    max_t, max_cop = sorted_pts[-1]
+    if outdoor_temp_f <= max_t or max_cop <= 0.0:
+        return interpolate_points(sorted_pts, outdoor_temp_f)
+
+    t_eff = min(outdoor_temp_f, max_extrap_temp_f)
+    if t_eff <= max_t:
+        return max_cop
+    lift_ref = max(15.0, condenser_temp_f - max_t)
+    lift_cur = max(15.0, condenser_temp_f - t_eff)
+    carnot_ratio = lift_ref / lift_cur
+    mult = min(max_extrap_multiplier, max(1.0, 1.0 + carnot_damping * (carnot_ratio - 1.0)))
+    return max_cop * mult
+
+
 def extract_boiler_call_minutes(telemetry: Mapping[str, Any] | None, producer_id: str) -> float:
     """Extract elapsed continuous call minutes for a boiler from runtime telemetry."""
     if not telemetry:
@@ -204,8 +238,8 @@ class InverterHeatPumpProducer(Producer):
     def cop_at(self, outdoor_temp_f: float, part_load: bool = False) -> float:
         """Interpolates COP at given outdoor ambient temperature."""
         if part_load and self.cop_curve_part_load:
-            return interpolate_points(self.cop_curve_part_load, outdoor_temp_f)
-        return interpolate_points(self.cop_curve_full_load, outdoor_temp_f)
+            return _interpolate_cop_curve(self.cop_curve_part_load, outdoor_temp_f)
+        return _interpolate_cop_curve(self.cop_curve_full_load, outdoor_temp_f)
 
     def cop_at_load(
         self,
@@ -228,9 +262,9 @@ class InverterHeatPumpProducer(Producer):
         if load_fraction is None and odu_load_fraction is None:
             return self.cop_at(outdoor_temp_f, part_load=part_load)
 
-        cop_full = interpolate_points(self.cop_curve_full_load, outdoor_temp_f)
+        cop_full = _interpolate_cop_curve(self.cop_curve_full_load, outdoor_temp_f)
         cop_part = (
-            interpolate_points(self.cop_curve_part_load, outdoor_temp_f) if self.cop_curve_part_load else cop_full
+            _interpolate_cop_curve(self.cop_curve_part_load, outdoor_temp_f) if self.cop_curve_part_load else cop_full
         )
 
         # Whole-ODU load fraction governs minimum-modulation short-cycling;
@@ -414,6 +448,7 @@ class ModulatingBoilerProducer(Producer):
         room_temps_by_zone: dict[str, float] | None = None,
         call_minutes: float = 0.0,
         load_btu: float | None = None,
+        zone_loads_btu: dict[str, float] | None = None,
     ) -> BoilerHydronicState:
         """
         Computes coupled supply temperature, blended primary-loop return temperature,
@@ -435,7 +470,9 @@ class ModulatingBoilerProducer(Producer):
 
         q_prim = max(1.0, self.primary_flow_gpm)
         if any(bool(getattr(em, "elements", ())) for em in active_emitters):
-            return self._estimate_physical_hydronic_state(t_supply, q_prim, zones, room_temps_by_zone, load_btu)
+            return self._estimate_physical_hydronic_state(
+                t_supply, q_prim, zones, room_temps_by_zone, load_btu, zone_loads_btu
+            )
         return self._estimate_legacy_hydronic_state(t_supply, q_prim, zones, load_btu)
 
     def _estimate_idle_hydronic_state(self, t_supply: float, load_btu: float | None) -> BoilerHydronicState:
@@ -463,6 +500,7 @@ class ModulatingBoilerProducer(Producer):
         zones: dict[str, list[DeliveryUnit]],
         room_temps_by_zone: dict[str, float] | None,
         load_btu: float | None,
+        zone_loads_btu: dict[str, float] | None = None,
     ) -> BoilerHydronicState:
         """Coupled water-to-air heat transfer and primary/secondary bypass solver for physical elements."""
         zone_flows = {
@@ -472,9 +510,10 @@ class ModulatingBoilerProducer(Producer):
         bypass_ratio = max(0.0, 1.0 - (total_zone_flow / q_prim))
         max_out = self.nominal_btu * self.rated_afue if self.nominal_btu > 0 else 0.0
 
-        def eval_zones_at_sec_supply(t_sec_sup: float) -> tuple[float, float]:
+        def eval_zones_at_sec_supply(t_sec_sup: float) -> tuple[float, float, dict[str, float]]:
             tot_q = 0.0
             weighted_ret = 0.0
+            q_by_zone: dict[str, float] = {}
             for zid, ems in zones.items():
                 q_z = zone_flows[zid]
                 t_room = room_temps_by_zone.get(zid, 68.0) if room_temps_by_zone else 68.0
@@ -490,13 +529,14 @@ class ModulatingBoilerProducer(Producer):
                     avg_dt = sum(getattr(e, "design_delta_t_f", 20.0) for e in ems) / len(ems)
                     dt_zone = min(avg_dt, max(0.0, t_sec_sup - t_room))
                     q_zone = 500.0 * q_z * dt_zone
+                q_by_zone[zid] = q_zone
                 tot_q += q_zone
                 weighted_ret += q_z * (t_sec_sup - dt_zone)
             t_ret_sec = weighted_ret / total_zone_flow if total_zone_flow > 0 else t_sec_sup
-            return tot_q, t_ret_sec
+            return tot_q, t_ret_sec, q_by_zone
 
         if total_zone_flow <= q_prim:
-            total_q, _ = eval_zones_at_sec_supply(t_supply)
+            total_q, _, zone_outputs = eval_zones_at_sec_supply(t_supply)
             if max_out > 0:
                 total_q = min(total_q, max_out)
             t_return = t_supply - (total_q / (500.0 * q_prim))
@@ -505,14 +545,15 @@ class ModulatingBoilerProducer(Producer):
             t_sec_sup = t_supply
             total_q = 0.0
             t_ret_sec = t_supply
+            zone_outputs = {}
             for _ in range(30):
-                total_q, t_ret_sec = eval_zones_at_sec_supply(t_sec_sup)
+                total_q, t_ret_sec, zone_outputs = eval_zones_at_sec_supply(t_sec_sup)
                 t_sec_new = (q_prim * t_supply + (total_zone_flow - q_prim) * t_ret_sec) / total_zone_flow
                 if abs(t_sec_new - t_sec_sup) < 0.02:
                     t_sec_sup = t_sec_new
                     break
                 t_sec_sup = 0.5 * t_sec_sup + 0.5 * t_sec_new
-            total_q, t_ret_sec = eval_zones_at_sec_supply(t_sec_sup)
+            total_q, t_ret_sec, zone_outputs = eval_zones_at_sec_supply(t_sec_sup)
             if max_out > 0 and total_q > max_out:
                 total_q = max_out
                 t_return = t_supply - (total_q / (500.0 * q_prim))
@@ -521,10 +562,30 @@ class ModulatingBoilerProducer(Producer):
 
         base_eff = self.efficiency_at(load_btu=None, return_water_temp_f=t_return)
         min_fire_output = self.min_fire_btu * base_eff
-        burner_short_cycling = self.min_fire_btu > 0 and total_q < min_fire_output
-        equiv_input_load = total_q / base_eff if base_eff > 0 else total_q
-        eff = self.efficiency_at(load_btu=equiv_input_load, return_water_temp_f=t_return)
-        eff, duty_short_cycling = self._apply_duty_cycle_penalty(eff, load_btu, max(total_q, min_fire_output))
+        if zone_loads_btu is not None and zone_outputs:
+            # Independent zone thermostats combine via staggered union on-time d = 1 - prod(1 - d_z)
+            # and expected open radiation while firing E[Q_open | firing] = sum(d_z * Q_z) / d,
+            # keeping hourly duty and burner min-fire checks consistent under occasional calls.
+            prob_off = 1.0
+            expected_open_q_num = 0.0
+            for zid, q_z in zone_outputs.items():
+                z_load = max(0.0, float(zone_loads_btu.get(zid, 0.0)))
+                ref_z = max(q_z, min_fire_output)
+                d_z = min(1.0, z_load / ref_z) if ref_z > 0.0 else 0.0
+                prob_off *= 1.0 - d_z
+                expected_open_q_num += d_z * q_z
+            union_duty = 1.0 - prob_off
+            expected_open_q = expected_open_q_num / union_duty if union_duty > 0.0 else total_q
+            burner_short_cycling = self.min_fire_btu > 0 and expected_open_q < min_fire_output
+            equiv_input_load = expected_open_q / base_eff if base_eff > 0 else expected_open_q
+            eff = self.efficiency_at(load_btu=equiv_input_load, return_water_temp_f=t_return)
+            eff, duty_short_cycling = self._apply_duty_cycle_penalty(eff, union_duty, 1.0)
+        else:
+            burner_short_cycling = self.min_fire_btu > 0 and total_q < min_fire_output
+            equiv_input_load = total_q / base_eff if base_eff > 0 else total_q
+            eff = self.efficiency_at(load_btu=equiv_input_load, return_water_temp_f=t_return)
+            avg_zone_q = total_q / max(1, len(zone_outputs))
+            eff, duty_short_cycling = self._apply_duty_cycle_penalty(eff, load_btu, max(avg_zone_q, min_fire_output))
 
         return BoilerHydronicState(
             supply_temp_f=t_supply,

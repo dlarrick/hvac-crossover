@@ -69,6 +69,9 @@ class Diagnostics:
     system_phase: SystemPhase
     odu_modes: dict[str, HvacMode] = field(default_factory=dict)
     space_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
+    space_optimal_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
+    space_fossil_baseline_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
+    space_hp_baseline_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
     space_cops: dict[str, float] = field(default_factory=dict)
     space_crossover_temps: dict[str, float] = field(default_factory=dict)
     space_hp_load_fractions: dict[str, float] = field(default_factory=dict)

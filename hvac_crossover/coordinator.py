@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,8 +30,10 @@ from .models.plan import Diagnostics, DispatchPlan, ProducerDirective, SpaceDire
 from .models.producers import InverterHeatPumpProducer, ModulatingBoilerProducer
 from .models.snapshot import SystemSnapshot
 from .models.spaces import ComfortRange, Space, SpaceCondition
-from .models.tariffs import TariffSchedule
+from .models.tariffs import MMBTU_PER_KWH, TariffSchedule
 from .models.topology import SystemTopology
+
+_EXACT_SOLVER_MAX_COMBINATIONS = 1024
 
 _REASON_WINDOW_OPEN = "Paused (window open)"
 _REASON_OUTDOOR_UNAVAILABLE = "Outdoor temp unavailable"
@@ -64,7 +68,11 @@ class _EvalContext:
     target_temps: dict[str, float | None] = field(default_factory=dict)
     requested_boiler_zones: set[tuple[str, str]] = field(default_factory=set)
     space_costs: dict[str, float] = field(default_factory=dict)
+    space_optimal_costs: dict[str, float] = field(default_factory=dict)
+    space_fossil_baseline_costs: dict[str, float] = field(default_factory=dict)
+    space_hp_baseline_costs: dict[str, float] = field(default_factory=dict)
     space_cops: dict[str, float] = field(default_factory=dict)
+    optimal_emitters: dict[str, list[str]] = field(default_factory=dict)
     space_crossover_temps: dict[str, float] = field(default_factory=dict)
     space_hp_load_fractions: dict[str, float] = field(default_factory=dict)
     heating_spaces: list[Space] = field(default_factory=list)
@@ -289,68 +297,618 @@ class DualFuelCoordinator:
                 if isinstance(e, HydronicEmitter):
                     ctx.requested_boiler_zones.add((e.producer_id, e.zone_id))
 
+    def _build_space_source_options(
+        self,
+        space: Space,
+        outdoor_temp_f: float,
+    ) -> list[list[DeliveryUnit]]:
+        """Group viable heating delivery units in `space` into mutually exclusive source options.
+
+        Returns one option for all viable HP heads (`MiniSplitHead`) plus one option per
+        fossil producer serving `space`.
+        """
+        safety_band = self.config.heat_pump_min_temp_safety_band_f
+        hp_heads: list[DeliveryUnit] = []
+        fossil_by_prod: dict[str, list[DeliveryUnit]] = {}
+        for emitter in space.emitters:
+            prod = self.topology.get_producer(emitter.producer_id)
+            if isinstance(prod, InverterHeatPumpProducer):
+                if prod.is_within_envelope(outdoor_temp_f, safety_band):
+                    hp_heads.append(emitter)
+            elif prod is not None:
+                fossil_by_prod.setdefault(emitter.producer_id, []).append(emitter)
+
+        options: list[list[DeliveryUnit]] = []
+        if hp_heads:
+            options.append(hp_heads)
+        for ems in fossil_by_prod.values():
+            options.append(ems)
+        return options
+
+    @staticmethod
+    def _option_uses_hydronic_zone(opt: Sequence[DeliveryUnit], zone_key: tuple[str, str]) -> bool:
+        return any(isinstance(e, HydronicEmitter) and (e.producer_id, e.zone_id) == zone_key for e in opt)
+
+    def _build_decision_blocks(
+        self,
+        eval_spaces: Sequence[Space],
+        options_by_space: dict[str, list[list[DeliveryUnit]]],
+        ctx: _EvalContext,
+        *,
+        enforce_shared_zone: bool = True,
+    ) -> list[list[dict[str, list[DeliveryUnit]]]]:
+        """Partition `eval_spaces` into decision blocks honoring shared hydronic valves.
+
+        Physical constraint for a shared hydronic loop `(boiler_id, zone_id)`:
+        `SECONDARY` produces on the loop if and only if `PRIMARY` produces on it.
+        - If no `PRIMARY` can fire the loop for `SECONDARY`, strip the loop from `SECONDARY`.
+        - If `PRIMARY` and `SECONDARY`(s) are jointly active/maintaining, group them into one
+          coupled block whose choices are Valve OPEN (all use loop) or Valve CLOSED (none use loop).
+        """
+        solvable_spaces = [s for s in eval_spaces if options_by_space.get(s.id)]
+        if not solvable_spaces:
+            return []
+
+        if not enforce_shared_zone:
+            return [[{sp.id: list(opt)} for opt in options_by_space[sp.id]] for sp in solvable_spaces]
+
+        working_options: dict[str, list[list[DeliveryUnit]]] = {
+            sp.id: [list(opt) for opt in options_by_space[sp.id]] for sp in solvable_spaces
+        }
+        eval_by_id = {sp.id: sp for sp in solvable_spaces}
+
+        shared_zones: list[tuple[str, str]] = []
+        seen_zones: set[tuple[str, str]] = set()
+        for sp in solvable_spaces:
+            for em in sp.emitters:
+                if isinstance(em, HydronicEmitter):
+                    zk = (em.producer_id, em.zone_id)
+                    if zk not in seen_zones:
+                        seen_zones.add(zk)
+                        if len(self.topology.get_shared_hydronic_spaces(em.producer_id, em.zone_id)) > 1:
+                            shared_zones.append(zk)
+
+        blocks: list[list[dict[str, list[DeliveryUnit]]]] = []
+        grouped_ids: set[str] = set()
+
+        for zk in shared_zones:
+            shared_spaces = self.topology.get_shared_hydronic_spaces(*zk)
+            primaries = [
+                p
+                for p in shared_spaces
+                if p.shared_boiler_role == SharedBoilerRole.PRIMARY and p.id in eval_by_id and p.id not in grouped_ids
+            ]
+            secondaries = [
+                s
+                for s in shared_spaces
+                if s.shared_boiler_role == SharedBoilerRole.SECONDARY and s.id in eval_by_id and s.id not in grouped_ids
+            ]
+            if not secondaries:
+                continue
+
+            coupled_primaries: list[Space] = []
+            coupled_secondaries: list[Space] = []
+            for sec in secondaries:
+                sec_active = sec.id in ctx.actively_calling_heat_ids
+                eligible_primaries = [
+                    p
+                    for p in primaries
+                    if (not sec_active or p.id in ctx.actively_calling_heat_ids)
+                    and any(self._option_uses_hydronic_zone(o, zk) for o in working_options.get(p.id, []))
+                ]
+                sec_has_zk = any(self._option_uses_hydronic_zone(o, zk) for o in working_options.get(sec.id, []))
+                if not eligible_primaries or not sec_has_zk:
+                    working_options[sec.id] = [
+                        o for o in working_options[sec.id] if not self._option_uses_hydronic_zone(o, zk)
+                    ]
+                else:
+                    coupled_secondaries.append(sec)
+                    for p in eligible_primaries:
+                        if p not in coupled_primaries:
+                            coupled_primaries.append(p)
+
+            if not coupled_secondaries:
+                continue
+
+            block_choices: list[dict[str, list[DeliveryUnit]]] = []
+            # 1. Valve OPEN: primary fires zk AND all coupled secondaries participate in zk
+            p_open = [
+                [o for o in working_options[p.id] if self._option_uses_hydronic_zone(o, zk)] for p in coupled_primaries
+            ]
+            s_open = [
+                [o for o in working_options[s.id] if self._option_uses_hydronic_zone(o, zk)]
+                for s in coupled_secondaries
+            ]
+            if all(p_open) and all(s_open):
+                for p_combo in itertools.product(*p_open):
+                    for s_combo in itertools.product(*s_open):
+                        choice: dict[str, list[DeliveryUnit]] = {}
+                        for p, opt in zip(coupled_primaries, p_combo):
+                            choice[p.id] = list(opt)
+                        for s, opt in zip(coupled_secondaries, s_combo):
+                            choice[s.id] = list(opt)
+                        block_choices.append(choice)
+
+            # 2. Valve CLOSED: no primary fires zk AND no coupled secondary uses zk
+            p_closed = [
+                [o for o in working_options[p.id] if not self._option_uses_hydronic_zone(o, zk)]
+                for p in coupled_primaries
+            ]
+            s_closed = [
+                [o for o in working_options[s.id] if not self._option_uses_hydronic_zone(o, zk)]
+                for s in coupled_secondaries
+            ]
+            if all(p_closed) and all(s_closed):
+                for p_combo in itertools.product(*p_closed):
+                    for s_combo in itertools.product(*s_closed):
+                        choice = {}
+                        for p, opt in zip(coupled_primaries, p_combo):
+                            choice[p.id] = list(opt)
+                        for s, opt in zip(coupled_secondaries, s_combo):
+                            choice[s.id] = list(opt)
+                        block_choices.append(choice)
+
+            if block_choices:
+                blocks.append(block_choices)
+                for m in coupled_primaries + coupled_secondaries:
+                    grouped_ids.add(m.id)
+
+        for sp in solvable_spaces:
+            if sp.id in grouped_ids:
+                continue
+            opts = working_options.get(sp.id, [])
+            if opts:
+                blocks.append([{sp.id: list(opt)} for opt in opts])
+
+        return blocks
+
+    def _evaluate_heating_assignment(
+        self,
+        eval_spaces: Sequence[Space],
+        assigned: dict[str, list[DeliveryUnit]],
+        snapshot: SystemSnapshot,
+        outdoor_temp_f: float,
+        ctx: _EvalContext,
+    ) -> tuple[float, float, dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+        """Evaluate total hourly cost ($/hr) and per-space unit costs for a coupled assignment.
+
+        Returns `(total_cost_hr, unit_cost_sum, space_costs_mmbtu, space_cops, odu_lfs, hp_lfs)`.
+        """
+        safety_band = self.config.heat_pump_min_temp_safety_band_f
+        per_space_cost: dict[str, float] = {}
+        per_space_cop: dict[str, float] = {}
+        hp_lfs: dict[str, float] = {}
+
+        # 1. Evaluate all fossil producers jointly across spaces assigned to each producer
+        fossil_groups: dict[str, list[tuple[Space, list[DeliveryUnit]]]] = {}
+        hp_spaces: list[Space] = []
+        hp_active_ids: dict[str, set[str]] = {}
+        for space in eval_spaces:
+            chosen = assigned.get(space.id, [])
+            if not chosen:
+                per_space_cost[space.id] = float("inf")
+                per_space_cop[space.id] = 0.0
+                continue
+            if any(isinstance(e, MiniSplitHead) for e in chosen):
+                hp_spaces.append(space)
+                hp_active_ids[space.id] = {e.id for e in chosen if isinstance(e, MiniSplitHead)}
+            else:
+                prod_id = chosen[0].producer_id
+                fossil_groups.setdefault(prod_id, []).append((space, chosen))
+
+        for prod_id, members in fossil_groups.items():
+            prod = self.topology.get_producer(prod_id)
+            if isinstance(prod, ModulatingBoilerProducer):
+                zone_loads: dict[str, float] = {}
+                for sp, ems in members:
+                    sp_req = ctx.space_required_rates.get(sp.id, 0.0)
+                    for em in ems:
+                        if isinstance(em, HydronicEmitter):
+                            zone_loads[em.zone_id] = zone_loads.get(em.zone_id, 0.0) + sp_req
+                            break
+                open_zones = set(zone_loads.keys())
+                canonical_ems, rts = self._collect_open_zone_emitters_and_temps(
+                    boiler_id=prod_id,
+                    open_zone_ids=open_zones,
+                    snapshot=snapshot,
+                )
+                call_mins = float(snapshot.boiler_call_minutes.get(prod_id, 0.0))
+                total_load = sum(zone_loads.values())
+                b_state = prod.estimate_hydronic_state(
+                    active_emitters=canonical_ems,
+                    outdoor_temp_f=outdoor_temp_f,
+                    room_temps_by_zone=rts,
+                    call_minutes=call_mins,
+                    load_btu=total_load,
+                    zone_loads_btu=zone_loads,
+                )
+                eff = b_state.efficiency
+                cost = prod.cost_per_mmbtu_at_efficiency(snapshot.tariffs, eff)
+            else:
+                total_load = sum(ctx.space_required_rates.get(sp.id, 0.0) for sp, _ in members)
+                eff = (
+                    prod.efficiency_at(load_btu=total_load)
+                    if hasattr(prod, "efficiency_at")
+                    else getattr(prod, "rated_afue", 0.81)
+                )
+                cost = prod.delivered_cost_per_mmbtu(
+                    outdoor_temp_f=outdoor_temp_f,
+                    tariffs=snapshot.tariffs,
+                    load_btu=total_load,
+                    telemetry=snapshot.telemetry,
+                    part_load=True,
+                )
+            for sp, _ in members:
+                per_space_cost[sp.id] = cost
+                per_space_cop[sp.id] = eff
+
+        # 2. Evaluate all HP-assigned spaces jointly with exact post-assignment ODU & head load fractions
+        odu_lfs: dict[str, float] = {}
+        if hp_spaces:
+            hp_space_ids = {sp.id for sp in hp_spaces}
+            odu_lfs = compute_odu_load_fractions(
+                topology=self.topology,
+                heating_spaces=hp_spaces,
+                space_required_rates=ctx.space_required_rates,
+                outdoor_temp_f=outdoor_temp_f,
+                calling_space_ids=hp_space_ids,
+                safety_band_f=safety_band,
+                flat_extrapolate_below_min=False,
+                active_emitter_ids_by_space=hp_active_ids,
+                round_digits=None,
+            )
+            hp_tel = dict(snapshot.telemetry)
+            if odu_lfs:
+                hp_tel["odu_load_fractions"] = odu_lfs
+
+            for sp in hp_spaces:
+                sp_cap = compute_space_hp_capacity_btu(
+                    space=sp,
+                    outdoor_temp_f=outdoor_temp_f,
+                    topology=self.topology,
+                    peer_spaces=hp_spaces,
+                    safety_band_f=safety_band,
+                    flat_extrapolate_below_min=False,
+                )
+                sp_req = ctx.space_required_rates.get(sp.id, 0.0)
+                sp_lf = min(1.0, sp_req / sp_cap) if sp_cap > 0.0 else 1.0
+                hp_lfs[sp.id] = sp_lf
+
+                heads = [e for e in assigned.get(sp.id, []) if isinstance(e, MiniSplitHead)]
+                weighted_cost = 0.0
+                weighted_cop = 0.0
+                weight_total = 0.0
+                for head in heads:
+                    h_cost, h_cop = self.economics.evaluate_delivery_unit_cost(
+                        delivery_unit=head,
+                        outdoor_temp_f=outdoor_temp_f,
+                        tariffs=snapshot.tariffs,
+                        topology=self.topology,
+                        load_btu=sp_req,
+                        telemetry=hp_tel,
+                        part_load=True,
+                        safety_band_f=safety_band,
+                        load_fraction=sp_lf,
+                    )
+                    if h_cost == float("inf"):
+                        weighted_cost = float("inf")
+                        weight_total = 0.0
+                        break
+                    w = max(1.0, float(getattr(head, "nominal_btu", 12000.0)))
+                    weighted_cost += h_cost * w
+                    weighted_cop += h_cop * w
+                    weight_total += w
+                if weight_total > 0.0:
+                    per_space_cost[sp.id] = weighted_cost / weight_total
+                    per_space_cop[sp.id] = weighted_cop / weight_total
+                else:
+                    per_space_cost[sp.id] = float("inf")
+                    per_space_cop[sp.id] = 0.0
+
+        total_cost_hr = 0.0
+        unit_cost_sum = 0.0
+        for sp in eval_spaces:
+            c = per_space_cost.get(sp.id, float("inf"))
+            if c == float("inf"):
+                return float("inf"), float("inf"), per_space_cost, per_space_cop, odu_lfs, hp_lfs
+            total_cost_hr += (ctx.space_required_rates.get(sp.id, 0.0) / 1_000_000.0) * c
+            unit_cost_sum += c
+
+        return total_cost_hr, unit_cost_sum, per_space_cost, per_space_cop, odu_lfs, hp_lfs
+
+    def _solve_optimal_heating_assignment(
+        self,
+        eval_spaces: Sequence[Space],
+        options_by_space: dict[str, list[list[DeliveryUnit]]],
+        snapshot: SystemSnapshot,
+        outdoor_temp_f: float,
+        ctx: _EvalContext,
+        *,
+        enforce_shared_zone: bool = True,
+    ) -> tuple[dict[str, list[DeliveryUnit]], dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+        """Find the global minimum-total-$/hr valid assignment across `eval_spaces`."""
+        blocks = self._build_decision_blocks(
+            eval_spaces=eval_spaces,
+            options_by_space=options_by_space,
+            ctx=ctx,
+            enforce_shared_zone=enforce_shared_zone,
+        )
+        if not blocks:
+            return {}, {}, {}, {}, {}
+
+        eval_by_id = {s.id: s for s in eval_spaces}
+        solvable_ids = {sid for blk in blocks for sid in blk[0]}
+        active_solvable = [eval_by_id[s.id] for s in eval_spaces if s.id in solvable_ids]
+        total_combos = math.prod(len(blk) for blk in blocks)
+
+        def score_key(tot_hr: float, unit_sum: float) -> tuple[float, float]:
+            return (round(tot_hr, 9), round(unit_sum, 6))
+
+        best_key: tuple[float, float] = (float("inf"), float("inf"))
+        best_result: tuple[
+            dict[str, list[DeliveryUnit]],
+            dict[str, float],
+            dict[str, float],
+            dict[str, float],
+            dict[str, float],
+        ] = ({}, {}, {}, {}, {})
+
+        if total_combos <= _EXACT_SOLVER_MAX_COMBINATIONS:
+            for combo in itertools.product(*blocks):
+                candidate: dict[str, list[DeliveryUnit]] = {}
+                for part in combo:
+                    candidate.update(part)
+                tot_hr, unit_sum, sc, scop, olf, hlf = self._evaluate_heating_assignment(
+                    active_solvable, candidate, snapshot, outdoor_temp_f, ctx
+                )
+                key = score_key(tot_hr, unit_sum)
+                if key < best_key:
+                    best_key = key
+                    best_result = (candidate, sc, scop, olf, hlf)
+        else:
+            # Coordinate-descent local search over coupled decision blocks for large (>10 space) topologies
+            seeds: list[list[dict[str, list[DeliveryUnit]]]] = []
+            for prefer_hp in (True, False):
+                seed_blocks: list[dict[str, list[DeliveryUnit]]] = []
+                for blk in blocks:
+                    if prefer_hp:
+                        chosen = next(
+                            (
+                                b
+                                for b in blk
+                                if all(any(isinstance(e, MiniSplitHead) for e in ems) for ems in b.values())
+                            ),
+                            blk[0],
+                        )
+                    else:
+                        chosen = next(
+                            (
+                                b
+                                for b in blk
+                                if all(not any(isinstance(e, MiniSplitHead) for e in ems) for ems in b.values())
+                            ),
+                            blk[0],
+                        )
+                    seed_blocks.append(chosen)
+                seeds.append(seed_blocks)
+            for seed_blocks in seeds:
+                cur_blocks = list(seed_blocks)
+                cur: dict[str, list[DeliveryUnit]] = {}
+                for part in cur_blocks:
+                    cur.update(part)
+                tot_hr, unit_sum, sc, scop, olf, hlf = self._evaluate_heating_assignment(
+                    active_solvable, cur, snapshot, outdoor_temp_f, ctx
+                )
+                cur_key = score_key(tot_hr, unit_sum)
+                for _ in range(8):
+                    improved = False
+                    for b_idx, blk in enumerate(blocks):
+                        for choice in blk:
+                            if choice == cur_blocks[b_idx]:
+                                continue
+                            trial = dict(cur)
+                            trial.update(choice)
+                            t_hr, u_sum, t_sc, t_scop, t_olf, t_hlf = self._evaluate_heating_assignment(
+                                active_solvable, trial, snapshot, outdoor_temp_f, ctx
+                            )
+                            t_key = score_key(t_hr, u_sum)
+                            if t_key < cur_key:
+                                cur_blocks[b_idx] = choice
+                                cur, cur_key = trial, t_key
+                                sc, scop, olf, hlf = t_sc, t_scop, t_olf, t_hlf
+                                improved = True
+                    if not improved:
+                        break
+                if cur_key < best_key:
+                    best_key = cur_key
+                    best_result = (cur, sc, scop, olf, hlf)
+
+        return best_result
+
+    def _compute_counterfactual_baselines(
+        self,
+        eval_spaces: Sequence[Space],
+        snapshot: SystemSnapshot,
+        outdoor_temp_f: float,
+        ctx: _EvalContext,
+    ) -> None:
+        """Populate per-space all-fossil and all-HP counterfactual $/MMBtu rates in `ctx`."""
+        safety_band = self.config.heat_pump_min_temp_safety_band_f
+
+        # 1. All-fossil baseline across all eval_spaces that have any fossil emitter
+        fossil_spaces: list[Space] = []
+        fossil_assigned: dict[str, list[DeliveryUnit]] = {}
+        for sp in eval_spaces:
+            fossil_by_prod: dict[str, list[DeliveryUnit]] = {}
+            for em in sp.emitters:
+                prod = self.topology.get_producer(em.producer_id)
+                if prod is not None and not isinstance(prod, InverterHeatPumpProducer):
+                    fossil_by_prod.setdefault(em.producer_id, []).append(em)
+            if fossil_by_prod:
+                fossil_spaces.append(sp)
+                # Use first (or cheapest if multiple) fossil producer for this space
+                if len(fossil_by_prod) == 1:
+                    fossil_assigned[sp.id] = next(iter(fossil_by_prod.values()))
+                else:
+                    best_ems = min(
+                        fossil_by_prod.values(),
+                        key=lambda ems: self.economics.evaluate_delivery_unit_cost(
+                            delivery_unit=ems[0],
+                            outdoor_temp_f=outdoor_temp_f,
+                            tariffs=snapshot.tariffs,
+                            topology=self.topology,
+                            load_btu=ctx.space_required_rates.get(sp.id, 0.0),
+                            telemetry=snapshot.telemetry,
+                            part_load=True,
+                            safety_band_f=safety_band,
+                        )[0],
+                    )
+                    fossil_assigned[sp.id] = best_ems
+
+        if fossil_spaces:
+            _, _, f_costs, _, _, _ = self._evaluate_heating_assignment(
+                fossil_spaces, fossil_assigned, snapshot, outdoor_temp_f, ctx
+            )
+            for sp in fossil_spaces:
+                c = f_costs.get(sp.id, float("inf"))
+                if c != float("inf") and c >= 0.0:
+                    ctx.space_fossil_baseline_costs[sp.id] = round(c, 4)
+
+        # 2. All-HP baseline across all eval_spaces that have any HP emitter
+        hp_viable_spaces: list[Space] = []
+        hp_assigned: dict[str, list[DeliveryUnit]] = {}
+        hp_locked_spaces: list[Space] = []
+        for sp in eval_spaces:
+            all_heads = [
+                em
+                for em in sp.emitters
+                if isinstance(em, MiniSplitHead)
+                and isinstance(self.topology.get_producer(em.producer_id), InverterHeatPumpProducer)
+            ]
+            if not all_heads:
+                continue
+            viable_heads = [
+                em
+                for em in all_heads
+                if self.topology.get_producer(em.producer_id).is_within_envelope(outdoor_temp_f, safety_band)
+            ]
+            if viable_heads:
+                hp_viable_spaces.append(sp)
+                hp_assigned[sp.id] = viable_heads
+            else:
+                hp_locked_spaces.append(sp)
+
+        if hp_viable_spaces:
+            _, _, h_costs, _, _, _ = self._evaluate_heating_assignment(
+                hp_viable_spaces, hp_assigned, snapshot, outdoor_temp_f, ctx
+            )
+            for sp in hp_viable_spaces:
+                c = h_costs.get(sp.id, float("inf"))
+                if c != float("inf") and c >= 0.0:
+                    ctx.space_hp_baseline_costs[sp.id] = round(c, 4)
+
+        if hp_locked_spaces:
+            # COP=1.0 electric resistance fallback when HP is locked out by low ambient
+            elec_rate = snapshot.tariffs.marginal_electric_cost_from_telemetry(snapshot.telemetry)
+            resistance_cost = round(max(0.0, elec_rate) / MMBTU_PER_KWH, 4)
+            for sp in hp_locked_spaces:
+                ctx.space_hp_baseline_costs[sp.id] = resistance_cost
+
     def _select_heating_emitters(
         self,
         snapshot: SystemSnapshot,
         outdoor_temp_f: float,
         ctx: _EvalContext,
     ) -> None:
-        """Run ODU capacity sharing, boiler coalition pruning, and per-space emitter selection."""
-        hp_caps_btu: dict[str, float] = {}
-        ctx.capacity_peer_ids = (
-            ctx.actively_calling_heat_ids if ctx.actively_calling_heat_ids else {s.id for s in ctx.heating_spaces}
+        """Run joint system-level minimum-cost dispatch, counterfactual baselines, and physical overrides."""
+        if not ctx.heating_spaces:
+            return
+
+        # 1. Determine active/plateau spaces vs satisfied idle standby spaces
+        active_spaces = [s for s in ctx.heating_spaces if s.id in ctx.plateau_heating_ids]
+        idle_spaces = [s for s in ctx.heating_spaces if s.id not in ctx.plateau_heating_ids]
+        if not active_spaces:
+            active_spaces = list(ctx.heating_spaces)
+            idle_spaces = []
+
+        options_by_space = {s.id: self._build_space_source_options(s, outdoor_temp_f) for s in ctx.heating_spaces}
+
+        # 2. Solve joint global minimum-cost assignment over active/plateau spaces
+        best_assigned, opt_costs, opt_cops, post_odu_lfs, post_hp_lfs = self._solve_optimal_heating_assignment(
+            eval_spaces=active_spaces,
+            options_by_space=options_by_space,
+            snapshot=snapshot,
+            outdoor_temp_f=outdoor_temp_f,
+            ctx=ctx,
         )
+
+        # Populate counterfactual all-fossil and all-HP baselines for all heating spaces
+        self._compute_counterfactual_baselines(active_spaces, snapshot, outdoor_temp_f, ctx)
+        if idle_spaces:
+            # Also compute baselines for satisfied idle spaces without perturbing active spaces
+            for sp in idle_spaces:
+                self._compute_counterfactual_baselines([sp], snapshot, outdoor_temp_f, ctx)
+
+        # Record boiler coalition spaces & post-coalition ODU load fractions for diagnostics/crossover
+        ctx.odu_load_fractions = {k: round(v, 3) for k, v in post_odu_lfs.items()}
+        for sp in active_spaces:
+            for em in best_assigned.get(sp.id, []):
+                if isinstance(em, HydronicEmitter) and isinstance(
+                    self.topology.get_producer(em.producer_id), ModulatingBoilerProducer
+                ):
+                    coal = ctx.coalition_spaces_by_boiler.setdefault(em.producer_id, [])
+                    if sp not in coal:
+                        coal.append(sp)
+
+        # Compute capacity peers and space HP load fractions (post-assignment for HP spaces)
+        hp_dispatched_ids = {
+            sp.id for sp in active_spaces if any(isinstance(e, MiniSplitHead) for e in best_assigned.get(sp.id, []))
+        }
+        ctx.capacity_peer_ids = (
+            hp_dispatched_ids
+            if hp_dispatched_ids
+            else (ctx.actively_calling_heat_ids or {s.id for s in ctx.heating_spaces})
+        )
+        hp_caps_btu: dict[str, float] = {}
         for space in ctx.heating_spaces:
             hp_cap = self._space_available_hp_capacity_btu(
                 space=space,
                 outdoor_temp_f=outdoor_temp_f,
-                calling_space_ids=ctx.capacity_peer_ids | {space.id},
+                calling_space_ids=hp_dispatched_ids | {space.id},
             )
             hp_caps_btu[space.id] = hp_cap
-            lf = min(1.0, ctx.space_required_rates[space.id] / hp_cap) if hp_cap > 0 else 1.0
-            ctx.space_hp_load_fractions[space.id] = round(lf, 3)
+            if space.id in post_hp_lfs:
+                ctx.space_hp_load_fractions[space.id] = round(post_hp_lfs[space.id], 3)
+            else:
+                lf = min(1.0, ctx.space_required_rates[space.id] / hp_cap) if hp_cap > 0 else 1.0
+                ctx.space_hp_load_fractions[space.id] = round(lf, 3)
 
-        ctx.odu_load_fractions = self._compute_odu_load_fractions(
-            heating_spaces=ctx.heating_spaces,
-            actively_calling_heat_ids=ctx.plateau_heating_ids,
-            space_required_rates=ctx.space_required_rates,
-            outdoor_temp_f=outdoor_temp_f,
-        )
+        # 3. For satisfied idle standby spaces, pick cheapest option independently
+        #    (shared-zone arbitration runs next and handles satisfied/unverified secondary vetoes)
+        for sp in idle_spaces:
+            sp_opts = options_by_space.get(sp.id, [])
+            if not sp_opts:
+                continue
+            sp_best, sp_c, sp_cop, _, _ = self._solve_optimal_heating_assignment(
+                eval_spaces=[sp],
+                options_by_space={sp.id: sp_opts},
+                snapshot=snapshot,
+                outdoor_temp_f=outdoor_temp_f,
+                ctx=ctx,
+                enforce_shared_zone=False,
+            )
+            if sp.id in sp_best:
+                best_assigned[sp.id] = sp_best[sp.id]
+                opt_costs[sp.id] = sp_c[sp.id]
+                opt_cops[sp.id] = sp_cop[sp.id]
 
-        coalition_boiler_eval = self._evaluate_boiler_coalitions(
-            heating_spaces=ctx.heating_spaces,
-            actively_calling_heat_ids=ctx.actively_calling_heat_ids,
-            plateau_heating_ids=ctx.plateau_heating_ids,
-            snapshot=snapshot,
-            outdoor_temp_f=outdoor_temp_f,
-            space_required_rates=ctx.space_required_rates,
-            space_hp_load_fractions=ctx.space_hp_load_fractions,
-            odu_load_fractions=ctx.odu_load_fractions,
-            out_coalition_spaces=ctx.coalition_spaces_by_boiler,
-        )
-
+        # 4. Apply physical/comfort overrides (rapid recovery, secondary shortfall rescue, capacity shortfall)
         secondary_needs_shared_zone = self._find_shared_zones_needed_by_secondaries(hp_caps_btu, ctx)
 
         for space in ctx.heating_spaces:
             cond = snapshot.spaces[space.id]
-            q_req = ctx.space_required_rates[space.id]
-            lf = ctx.space_hp_load_fractions[space.id]
-            actively_calling = space.id in ctx.actively_calling_heat_ids
-
-            ranked = self._rank_space_emitters_with_coalition(
-                space=space,
-                snapshot=snapshot,
-                outdoor_temp_f=outdoor_temp_f,
-                load_btu=q_req,
-                load_fraction=lf,
-                coalition_eval=coalition_boiler_eval.get(space.id),
-                odu_load_fractions=ctx.odu_load_fractions,
-            )
-            if not ranked:
-                continue
-
-            best_emitter, best_cost, best_eff = ranked[0]
-            if best_cost == float("inf"):
+            chosen_emitters = best_assigned.get(space.id)
+            if not chosen_emitters:
                 ctx.candidate_space_modes[space.id] = HvacMode.OFF
                 ctx.candidate_emitters[space.id] = []
                 ctx.space_override_reasons[space.id] = _REASON_HP_LOCKOUT
@@ -360,11 +918,15 @@ class DualFuelCoordinator:
                 )
                 continue
 
-            ctx.space_costs[space.id] = round(best_cost, 2)
+            best_cost = opt_costs.get(space.id, 0.0)
+            best_eff = opt_cops.get(space.id, 0.0)
+            ctx.space_costs[space.id] = round(best_cost, 4)
+            ctx.space_optimal_costs[space.id] = round(best_cost, 4)
             ctx.space_cops[space.id] = round(best_eff, 2)
-            ranked_by_id = {em.id: (c, ef) for em, c, ef in ranked}
-            viable_ids = {em.id for em, c, _ in ranked if c != float("inf")}
-            selected_emitters = _select_all_of_winning_type(space.emitters, best_emitter, viable_ids)
+            ctx.optimal_emitters[space.id] = [e.id for e in chosen_emitters]
+
+            selected_emitters = list(chosen_emitters)
+            actively_calling = space.id in ctx.actively_calling_heat_ids
 
             if cond.recovery_mode == RecoveryMode.RAPID_ALL_SOURCES and cond.comfort.demands_heat(cond.current_temp):
                 all_viable = self._viable_heating_emitters_for_space(
@@ -377,10 +939,21 @@ class DualFuelCoordinator:
                         f"Space '{space.name}' rapid recovery active: engaging all viable heating sources."
                     )
             elif actively_calling:
+                # Build quick per-emitter cost map for override telemetry fallback
+                ranked_by_id = {em.id: (best_cost, best_eff) for em in selected_emitters}
+                for opt in options_by_space.get(space.id, []):
+                    if opt and opt[0].id not in ranked_by_id:
+                        c_alt = (
+                            ctx.space_hp_baseline_costs.get(space.id, best_cost)
+                            if isinstance(opt[0], MiniSplitHead)
+                            else ctx.space_fossil_baseline_costs.get(space.id, best_cost)
+                        )
+                        for em in opt:
+                            ranked_by_id[em.id] = (c_alt, best_eff)
                 selected_emitters = self._apply_active_heating_overrides(
                     space=space,
                     selected_emitters=selected_emitters,
-                    winning_type=type(best_emitter),
+                    winning_type=type(selected_emitters[0]),
                     best_cost=best_cost,
                     best_eff=best_eff,
                     ranked_by_id=ranked_by_id,
@@ -397,6 +970,45 @@ class DualFuelCoordinator:
                     ctx.requested_boiler_zones.add((e.producer_id, e.zone_id))
 
             self._record_hp_lockout_explanation(space, selected_emitters, outdoor_temp_f, ctx)
+
+        self._align_secondaries_with_open_shared_zones(ctx)
+
+    def _align_secondaries_with_open_shared_zones(self, ctx: _EvalContext) -> None:
+        """Align calling SECONDARY spaces to participate when an override opens their PRIMARY's shared zone."""
+        open_primary_zones: dict[tuple[str, str], str] = {}
+        for space in ctx.heating_spaces:
+            if space.id not in ctx.actively_calling_heat_ids or space.shared_boiler_role != SharedBoilerRole.PRIMARY:
+                continue
+            cand_ids = set(ctx.candidate_emitters.get(space.id, []))
+            for em in space.emitters:
+                if isinstance(em, HydronicEmitter) and em.id in cand_ids:
+                    zk = (em.producer_id, em.zone_id)
+                    if len(self.topology.get_shared_hydronic_spaces(*zk)) > 1:
+                        open_primary_zones[zk] = space.name
+
+        if not open_primary_zones:
+            return
+
+        for space in ctx.heating_spaces:
+            if space.id not in ctx.actively_calling_heat_ids or space.shared_boiler_role != SharedBoilerRole.SECONDARY:
+                continue
+            if ctx.space_override_reasons.get(space.id) == _REASON_RAPID_RECOVERY:
+                continue
+            cand_ids = ctx.candidate_emitters.get(space.id, [])
+            for em in space.emitters:
+                if not isinstance(em, HydronicEmitter):
+                    continue
+                zk = (em.producer_id, em.zone_id)
+                primary_name = open_primary_zones.get(zk)
+                if primary_name is None or em.id in cand_ids:
+                    continue
+                ctx.candidate_emitters[space.id] = [em.id]
+                ctx.requested_boiler_zones.add(zk)
+                ctx.explanations.append(
+                    f"Space '{space.name}' participating in open shared boiler zone '{em.zone_id}' "
+                    f"driven by '{primary_name}'."
+                )
+                break
 
     def _find_shared_zones_needed_by_secondaries(
         self,
@@ -446,14 +1058,15 @@ class DualFuelCoordinator:
         ]
         if forced_shared_hydronics:
             first_cost, first_eff = ranked_by_id.get(forced_shared_hydronics[0].id, (best_cost, best_eff))
-            ctx.space_costs[space.id] = round(first_cost, 2)
+            ctx.space_costs[space.id] = round(first_cost, 4)
             ctx.space_cops[space.id] = round(first_eff, 2)
             ctx.space_override_reasons[space.id] = _REASON_SUPPORTING_SHARED_ZONE
             ctx.explanations.append(
                 f"Space '{space.name}' dispatched boiler-only on shared zone "
                 f"'{forced_shared_hydronics[0].zone_id}' to support secondary space with HP shortfall."
             )
-            return forced_shared_hydronics
+            selected_emitters = list(forced_shared_hydronics)
+            winning_type = HydronicEmitter
 
         q_loss = ctx.space_losses[space.id]
         primary_cap = self._emitters_capacity_btu(space, selected_emitters, snapshot, hp_cap_btu, use_max_ramp=False)
@@ -486,9 +1099,14 @@ class DualFuelCoordinator:
         shortfall_reason = _REASON_HP_SHORTFALL if winning_type is MiniSplitHead else _REASON_BOILER_SHORTFALL
         ctx.space_override_reasons[space.id] = shortfall_reason
 
-        if permanent_shortfall and alt_net > 0.0 and alt_rise >= self.config.min_progress_rate_f_per_hr:
+        if (
+            not forced_shared_hydronics
+            and permanent_shortfall
+            and alt_net > 0.0
+            and alt_rise >= self.config.min_progress_rate_f_per_hr
+        ):
             alt_cost, alt_eff = ranked_by_id.get(alt_emitters[0].id, (best_cost, best_eff))
-            ctx.space_costs[space.id] = round(alt_cost, 2)
+            ctx.space_costs[space.id] = round(alt_cost, 4)
             ctx.space_cops[space.id] = round(alt_eff, 2)
             ctx.explanations.append(
                 f"Space '{space.name}' capacity shortfall on primary source "
@@ -716,21 +1334,27 @@ class DualFuelCoordinator:
             elif isinstance(producer, ModulatingBoilerProducer):
                 active_zones = [zone_id for b_id, zone_id in ctx.approved_boiler_zones if b_id == producer.id]
                 is_active = bool(active_zones)
-                active_load_btu = sum(
-                    ctx.space_required_rates.get(s.id, 0.0)
-                    for s in self.topology.get_spaces_for_producer(producer.id)
-                    if (s_dir := space_directives.get(s.id)) is not None
-                    and s_dir.hvac_mode != HvacMode.OFF
-                    and any(
-                        isinstance(e, HydronicEmitter)
-                        and e.producer_id == producer.id
-                        and e.id in s_dir.active_delivery_unit_ids
-                        for e in s.emitters
-                    )
-                )
+                active_zone_set = set(active_zones)
+                zone_loads_btu: dict[str, float] = {}
+                for s in self.topology.get_spaces_for_producer(producer.id):
+                    s_dir = space_directives.get(s.id)
+                    if s_dir is None or s_dir.hvac_mode == HvacMode.OFF:
+                        continue
+                    for e in s.emitters:
+                        if (
+                            isinstance(e, HydronicEmitter)
+                            and e.producer_id == producer.id
+                            and e.zone_id in active_zone_set
+                            and e.id in s_dir.active_delivery_unit_ids
+                        ):
+                            zone_loads_btu[e.zone_id] = zone_loads_btu.get(
+                                e.zone_id, 0.0
+                            ) + ctx.space_required_rates.get(s.id, 0.0)
+                            break
+                active_load_btu = sum(zone_loads_btu.values())
                 active_ems, room_temps_by_zone = self._collect_open_zone_emitters_and_temps(
                     boiler_id=producer.id,
-                    open_zone_ids=set(active_zones),
+                    open_zone_ids=active_zone_set,
                     snapshot=snapshot,
                 )
                 call_mins = float(snapshot.boiler_call_minutes.get(producer.id, 0.0))
@@ -740,6 +1364,7 @@ class DualFuelCoordinator:
                     room_temps_by_zone=room_temps_by_zone or None,
                     call_minutes=call_mins,
                     load_btu=active_load_btu if (is_active and not ctx.outdoor_unavailable) else None,
+                    zone_loads_btu=zone_loads_btu if (is_active and not ctx.outdoor_unavailable) else None,
                 )
                 producer_directives[producer.id] = ProducerDirective(
                     producer_id=producer.id,
@@ -836,11 +1461,24 @@ class DualFuelCoordinator:
             else {}
         )
 
+        if not ctx.outdoor_unavailable and snapshot.outdoor_temp is not None:
+            self._recompute_final_dispatched_costs(
+                snapshot=snapshot,
+                outdoor_temp_f=snapshot.outdoor_temp,
+                space_directives=space_directives,
+                producer_directives=producer_directives,
+                diagnostic_odu_load_fractions=diagnostic_odu_load_fractions,
+                ctx=ctx,
+            )
+
         return Diagnostics(
             economic_crossover_temp=round(crossover_temp, 1),
             system_phase=system_phase,
             odu_modes=odu_modes,
             space_costs_per_mmbtu=ctx.space_costs,
+            space_optimal_costs_per_mmbtu=ctx.space_optimal_costs,
+            space_fossil_baseline_costs_per_mmbtu=ctx.space_fossil_baseline_costs,
+            space_hp_baseline_costs_per_mmbtu=ctx.space_hp_baseline_costs,
             space_cops=ctx.space_cops,
             space_crossover_temps=ctx.space_crossover_temps,
             space_hp_load_fractions=ctx.space_hp_load_fractions,
@@ -1027,219 +1665,161 @@ class DualFuelCoordinator:
         primaries = [p for p in shared if p.shared_boiler_role == SharedBoilerRole.PRIMARY]
         return any(p.id in actively_calling_heat_ids for p in primaries)
 
-    def _best_non_boiler_cost(
-        self,
-        space: Space,
-        boiler_id: str,
-        snapshot: SystemSnapshot,
-        outdoor_temp_f: float,
-        load_btu: float,
-        load_fraction: float,
-        odu_load_fractions: dict[str, float] | None,
-    ) -> float:
-        """Return lowest delivered $/MMBtu among `space`'s emitters not served by `boiler_id`."""
-        alt_tel = dict(snapshot.telemetry)
-        if odu_load_fractions:
-            alt_tel["odu_load_fractions"] = odu_load_fractions
-        best_alt = float("inf")
-        for e in space.emitters:
-            if e.producer_id == boiler_id:
-                continue
-            cost, _ = self.economics.evaluate_delivery_unit_cost(
-                delivery_unit=e,
-                outdoor_temp_f=outdoor_temp_f,
-                tariffs=snapshot.tariffs,
-                topology=self.topology,
-                load_btu=load_btu,
-                telemetry=alt_tel,
-                part_load=True,
-                safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
-                load_fraction=load_fraction,
-            )
-            if cost < best_alt:
-                best_alt = cost
-        return best_alt
-
-    def _solve_single_boiler_coalition(
+    def _recompute_final_dispatched_costs(
         self,
         *,
-        boiler: ModulatingBoilerProducer,
-        eligible: list[Space],
-        heating_spaces: list[Space],
-        actively_calling_heat_ids: set[str],
-        coalition_candidate_ids: set[str],
         snapshot: SystemSnapshot,
         outdoor_temp_f: float,
-        space_required_rates: dict[str, float],
-        space_hp_load_fractions: dict[str, float],
-    ) -> tuple[list[Space], float, float]:
-        """Fixed-point prune a modulating boiler's eligible zone coalition."""
-        coalition = list(eligible)
-        call_mins = float(snapshot.boiler_call_minutes.get(boiler.id, 0.0))
-        final_cost = float("inf")
-        final_eff = boiler.rated_afue
-
-        while coalition:
-            open_zone_ids = {
-                e.zone_id
-                for s in coalition
-                for e in s.emitters
-                if isinstance(e, HydronicEmitter) and e.producer_id == boiler.id
-            }
-            coalition_emitters, room_temps_by_zone = self._collect_open_zone_emitters_and_temps(
-                boiler_id=boiler.id,
-                open_zone_ids=open_zone_ids,
-                snapshot=snapshot,
+        space_directives: dict[str, SpaceDirective],
+        producer_directives: dict[str, ProducerDirective],
+        diagnostic_odu_load_fractions: dict[str, float],
+        ctx: _EvalContext,
+    ) -> None:
+        """Update `ctx.space_costs` when any space's emitters changed after overrides/arbitration."""
+        any_changed = any(
+            (
+                (s_dir := space_directives.get(sp.id)) is not None
+                and s_dir.hvac_mode != HvacMode.OFF
+                and bool(s_dir.active_delivery_unit_ids)
+                and list(s_dir.active_delivery_unit_ids) != ctx.optimal_emitters.get(sp.id)
             )
-            total_load = sum(space_required_rates[s.id] for s in coalition)
-            b_state = boiler.estimate_hydronic_state(
-                active_emitters=coalition_emitters,
-                outdoor_temp_f=outdoor_temp_f,
-                room_temps_by_zone=room_temps_by_zone,
-                call_minutes=call_mins,
-                load_btu=total_load,
-            )
-            b_eff = b_state.efficiency
-            b_cost = boiler.cost_per_mmbtu_at_efficiency(snapshot.tariffs, b_eff)
+            for sp in ctx.heating_spaces
+        )
+        if not any_changed:
+            return
 
-            coalition_ids = {s.id for s in coalition}
-            non_coalition_active_ids = coalition_candidate_ids - coalition_ids
-            next_coalition: list[Space] = []
-            for s in coalition:
-                leave_peer_ids = non_coalition_active_ids | {s.id}
-                leave_spaces = [sp for sp in heating_spaces if sp.id in leave_peer_ids]
-                leave_odu_lfs = self._compute_odu_load_fractions(
-                    heating_spaces=leave_spaces,
-                    actively_calling_heat_ids=leave_peer_ids,
-                    space_required_rates=space_required_rates,
-                    outdoor_temp_f=outdoor_temp_f,
-                )
-                best_alt = self._best_non_boiler_cost(
-                    space=s,
-                    boiler_id=boiler.id,
-                    snapshot=snapshot,
-                    outdoor_temp_f=outdoor_temp_f,
-                    load_btu=space_required_rates[s.id],
-                    load_fraction=space_hp_load_fractions[s.id],
-                    odu_load_fractions=leave_odu_lfs,
-                )
-                if b_cost <= best_alt:
-                    next_coalition.append(s)
+        safety_band = self.config.heat_pump_min_temp_safety_band_f
+        hp_tel = dict(snapshot.telemetry)
+        if diagnostic_odu_load_fractions:
+            hp_tel["odu_load_fractions"] = diagnostic_odu_load_fractions
 
-            next_calling_ids = {s.id for s in next_coalition} & actively_calling_heat_ids
-            next_coalition = [
-                s
-                for s in next_coalition
-                if any(
-                    isinstance(e, HydronicEmitter)
-                    and e.producer_id == boiler.id
-                    and self._is_hydronic_zone_available_for_coalition(s, e, next_calling_ids)
-                    for e in s.emitters
-                )
-            ]
-            if len(next_coalition) == len(coalition):
-                final_cost = b_cost
-                final_eff = b_eff
-                break
-            coalition = next_coalition
+        final_hp_spaces = [
+            sp
+            for sp in ctx.heating_spaces
+            if (sd := space_directives.get(sp.id)) is not None
+            and sd.hvac_mode != HvacMode.OFF
+            and any(isinstance(e, MiniSplitHead) and e.id in sd.active_delivery_unit_ids for e in sp.emitters)
+        ]
 
-        return coalition, final_cost, final_eff
-
-    def _evaluate_boiler_coalitions(
-        self,
-        heating_spaces: list[Space],
-        actively_calling_heat_ids: set[str],
-        snapshot: SystemSnapshot,
-        outdoor_temp_f: float,
-        space_required_rates: dict[str, float],
-        space_hp_load_fractions: dict[str, float],
-        odu_load_fractions: dict[str, float] | None = None,
-        out_coalition_spaces: dict[str, list[Space]] | None = None,
-        plateau_heating_ids: set[str] | None = None,
-    ) -> dict[str, dict[str, tuple[float, float]]]:
-        """Solve multi-zone modulating boiler interdependence via top-down fixed-point pruning."""
-        del odu_load_fractions  # per-leave ODU load fractions are recomputed inside fixed-point loop
-        result: dict[str, dict[str, tuple[float, float]]] = {}
-        coalition_candidate_ids = plateau_heating_ids if plateau_heating_ids is not None else actively_calling_heat_ids
-        active_spaces = [s for s in heating_spaces if s.id in coalition_candidate_ids]
-        if not active_spaces:
-            return result
-
-        for boiler in self.topology.producers:
-            if not isinstance(boiler, ModulatingBoilerProducer):
+        for space in ctx.heating_spaces:
+            s_dir = space_directives.get(space.id)
+            if s_dir is None or s_dir.hvac_mode == HvacMode.OFF or not s_dir.active_delivery_unit_ids:
                 continue
-            eligible = [
-                s
-                for s in active_spaces
-                if any(
-                    isinstance(e, HydronicEmitter)
-                    and e.producer_id == boiler.id
-                    and self._is_hydronic_zone_available_for_coalition(s, e, actively_calling_heat_ids)
-                    for e in s.emitters
-                )
-            ]
-            if not eligible:
-                continue
+            final_ids = list(s_dir.active_delivery_unit_ids)
 
-            coalition, final_cost, final_eff = self._solve_single_boiler_coalition(
-                boiler=boiler,
-                eligible=eligible,
-                heating_spaces=heating_spaces,
-                actively_calling_heat_ids=actively_calling_heat_ids,
-                coalition_candidate_ids=coalition_candidate_ids,
-                snapshot=snapshot,
-                outdoor_temp_f=outdoor_temp_f,
-                space_required_rates=space_required_rates,
-                space_hp_load_fractions=space_hp_load_fractions,
-            )
-            if out_coalition_spaces is not None:
-                out_coalition_spaces[boiler.id] = list(coalition)
-            for s in coalition:
-                result.setdefault(s.id, {})[boiler.id] = (final_cost, final_eff)
-
-        return result
-
-    def _rank_space_emitters_with_coalition(
-        self,
-        space: Space,
-        snapshot: SystemSnapshot,
-        outdoor_temp_f: float,
-        load_btu: float,
-        load_fraction: float,
-        coalition_eval: dict[str, tuple[float, float]] | None,
-        odu_load_fractions: dict[str, float] | None = None,
-    ) -> list[tuple[DeliveryUnit, float, float]]:
-        """Rank space emitters using load-interpolated HP COP and joint coalition boiler economics."""
-        cond = snapshot.spaces.get(space.id)
-        ranked: list[tuple[DeliveryUnit, float, float]] = []
-        for emitter in space.emitters:
-            if (
-                coalition_eval is not None
-                and isinstance(emitter, HydronicEmitter)
-                and emitter.producer_id in coalition_eval
-            ):
-                cost, eff = coalition_eval[emitter.producer_id]
-            else:
-                tel = dict(snapshot.telemetry)
-                if odu_load_fractions:
-                    tel["odu_load_fractions"] = odu_load_fractions
-                if isinstance(emitter, HydronicEmitter) and cond is not None:
-                    tel["room_temps_by_zone"] = {emitter.zone_id: cond.current_temp}
-                cost, eff = self.economics.evaluate_delivery_unit_cost(
-                    delivery_unit=emitter,
+            # Blend actual dispatched emitters weighted by estimated heating output capacity
+            cond = snapshot.spaces.get(space.id)
+            room_temp = cond.current_temp if cond else 68.0
+            sp_req = ctx.space_required_rates.get(space.id, 0.0)
+            if space in final_hp_spaces:
+                sp_cap = compute_space_hp_capacity_btu(
+                    space=space,
                     outdoor_temp_f=outdoor_temp_f,
-                    tariffs=snapshot.tariffs,
                     topology=self.topology,
-                    load_btu=load_btu,
-                    telemetry=tel,
-                    part_load=True,
-                    safety_band_f=self.config.heat_pump_min_temp_safety_band_f,
-                    load_fraction=load_fraction,
+                    peer_spaces=final_hp_spaces,
+                    safety_band_f=safety_band,
+                    flat_extrapolate_below_min=False,
                 )
-            ranked.append((emitter, cost, eff))
+                sp_lf: float | None = min(1.0, sp_req / sp_cap) if sp_cap > 0.0 else 1.0
+            else:
+                sp_lf = ctx.space_hp_load_fractions.get(space.id)
 
-        ranked.sort(key=lambda x: x[1])
-        return ranked
+            weighted_cost = 0.0
+            weight_total = 0.0
+            for em in space.emitters:
+                if em.id not in final_ids:
+                    continue
+                prod = self.topology.get_producer(em.producer_id)
+                if prod is None:
+                    continue
+                if isinstance(prod, InverterHeatPumpProducer):
+                    c_unit, _ = self.economics.evaluate_delivery_unit_cost(
+                        delivery_unit=em,
+                        outdoor_temp_f=outdoor_temp_f,
+                        tariffs=snapshot.tariffs,
+                        topology=self.topology,
+                        load_btu=sp_req,
+                        telemetry=hp_tel,
+                        part_load=True,
+                        safety_band_f=safety_band,
+                        load_fraction=sp_lf,
+                    )
+                    prod_nom = prod.nominal_btu or 0.0
+                    scale = (prod.max_capacity_at(outdoor_temp_f) / prod_nom) if prod_nom > 0 else 1.0
+                    cap_w = max(1.0, float(getattr(em, "nominal_btu", 12000.0)) * max(0.1, scale))
+                else:
+                    p_dir = producer_directives.get(prod.id)
+                    if (
+                        p_dir is not None
+                        and p_dir.is_active
+                        and p_dir.estimated_efficiency is not None
+                        and p_dir.estimated_efficiency > 0.0
+                    ):
+                        eff = p_dir.estimated_efficiency
+                        c_unit = (
+                            prod.cost_per_mmbtu_at_efficiency(snapshot.tariffs, eff)
+                            if hasattr(prod, "cost_per_mmbtu_at_efficiency")
+                            else snapshot.tariffs.fuel_cost_per_mmbtu_input(prod.fuel_type) / eff
+                        )
+                    else:
+                        c_unit, _ = self.economics.evaluate_delivery_unit_cost(
+                            delivery_unit=em,
+                            outdoor_temp_f=outdoor_temp_f,
+                            tariffs=snapshot.tariffs,
+                            topology=self.topology,
+                            load_btu=sp_req,
+                            telemetry=snapshot.telemetry,
+                            part_load=True,
+                            safety_band_f=safety_band,
+                        )
+                    if isinstance(em, HydronicEmitter) and isinstance(prod, ModulatingBoilerProducer):
+                        call_mins = float(snapshot.boiler_call_minutes.get(prod.id, 0.0))
+                        t_sup = (
+                            p_dir.estimated_supply_temp_f
+                            if p_dir is not None and p_dir.estimated_supply_temp_f is not None
+                            else prod.estimate_supply_temperature(
+                                active_emitters=[em],
+                                outdoor_temp_f=outdoor_temp_f,
+                                call_minutes=call_mins,
+                            )
+                        )
+                        if em.elements:
+                            q_out, _ = em.estimate_output_and_delta_t(t_sup, room_temp_f=room_temp)
+                            cap_w = max(1.0, q_out if q_out > 0 else sp_req)
+                        else:
+                            # Placeholder SECONDARY hydronic emitter on a shared zone: apportion the
+                            # canonical PRIMARY emitter's physical output instead of falling back to
+                            # an uncalibrated legacy 35,000 BTU/h default.
+                            shared_spaces = self.topology.get_shared_hydronic_spaces(em.producer_id, em.zone_id)
+                            canonical_ems, rts = self._collect_open_zone_emitters_and_temps(
+                                em.producer_id, {em.zone_id}, snapshot
+                            )
+                            phys_em = next((ce for ce in canonical_ems if ce.elements), None)
+                            if phys_em is not None:
+                                z_q, _ = phys_em.estimate_output_and_delta_t(
+                                    t_sup, room_temp_f=rts.get(em.zone_id, room_temp)
+                                )
+                                z_req = sum(ctx.space_required_rates.get(sh.id, 0.0) for sh in shared_spaces)
+                                share = (
+                                    (sp_req / z_req)
+                                    if (z_req > 0.0 and sp_req > 0.0)
+                                    else (1.0 / max(1, len(shared_spaces)))
+                                )
+                                cap_w = max(1.0, z_q * share if z_q > 0 else sp_req)
+                            else:
+                                cap_w = max(1.0, sp_req)
+                    else:
+                        cap_w = max(1.0, sp_req)
+
+                if c_unit != float("inf") and c_unit >= 0.0:
+                    weighted_cost += c_unit * cap_w
+                    weight_total += cap_w
+
+            if weight_total > 0.0:
+                final_cost = round(weighted_cost / weight_total, 4)
+                ctx.space_costs[space.id] = final_cost
+                if space.id in ctx.space_optimal_costs:
+                    ctx.space_optimal_costs[space.id] = min(ctx.space_optimal_costs[space.id], final_cost)
 
     def _decide_secondary_space_fallback(
         self,
@@ -1321,7 +1901,7 @@ class DualFuelCoordinator:
             all_of_type = _select_all_of_winning_type(secondary.emitters, best_unit, viable_ids)
             ctx.candidate_emitters[secondary.id] = [e.id for e in all_of_type]
             ctx.candidate_space_modes[secondary.id] = HvacMode.HEAT
-            ctx.space_costs[secondary.id] = round(best_cost, 2)
+            ctx.space_costs[secondary.id] = round(best_cost, 4)
             ctx.space_cops[secondary.id] = round(best_eff, 2)
             ctx.explanations.append(
                 f"Shared hydronic zone '{zone_id}' call cancelled: Primary space '{primary_name}' "
