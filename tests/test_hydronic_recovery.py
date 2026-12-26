@@ -7,9 +7,12 @@ import unittest
 from hvac_crossover import (
     BoilerResetMode,
     CondensingState,
+    CoordinatorConfig,
     DualFuelCoordinator,
     EmitterType,
     FuelType,
+    HvacAction,
+    HvacMode,
     HydronicElement,
     HydronicEmitter,
     InverterHeatPumpProducer,
@@ -1497,6 +1500,108 @@ class TestLoadDependentRecoveryCoalitionAndSupplementation(unittest.TestCase):
         self.assertIn("pb_b", pb_units)
         self.assertIn("pb_o1", pb_units)
         self.assertIn("z2", plan_sf.producer_directives["alta150"].active_zones)
+
+    def test_producer_offline_excludes_from_heating_cooling_and_baselines(self):
+        """Marking a producer offline excludes all its emitters from heating, cooling,
+        shortfall/rapid-recovery overrides, and counterfactual baselines."""
+        # 1. Boiler offline at 10F (where boiler would normally win) -> falls back to HP
+        self.boiler.offline = True
+        try:
+            plan_b_off = self.coordinator.evaluate_conditions(
+                outdoor_temp=10.0,
+                tariffs=TariffSchedule(elec_cost_per_kwh=0.26, gas_cost_per_therm=1.88),
+                spaces={"first_floor": {"current": 64.0, "heat_to": 68.0}},
+            )
+            f1_dir = plan_b_off.space_directives["first_floor"]
+            self.assertEqual(f1_dir.hvac_mode, HvacMode.HEAT)
+            self.assertEqual(set(f1_dir.active_delivery_unit_ids), {"f1_primary", "f1_cassette"})
+            self.assertFalse(plan_b_off.producer_directives["alta150"].is_active)
+            self.assertNotIn("first_floor", plan_b_off.diagnostics.space_fossil_baseline_costs_per_mmbtu)
+            self.assertTrue(any("offline" in e.lower() for e in plan_b_off.diagnostics.explanations))
+        finally:
+            self.boiler.offline = False
+
+        # 2. Both ODUs offline during cooling -> cooling space cleanly turns OFF
+        self.odu1.offline = True
+        self.odu2.offline = True
+        try:
+            plan_cool = self.coordinator.evaluate_conditions(
+                outdoor_temp=85.0,
+                tariffs=self.tariffs,
+                spaces={"first_floor": {"current": 78.0, "heat_to": 68.0, "cool_to": 74.0}},
+            )
+            self.assertEqual(plan_cool.space_directives["first_floor"].hvac_mode, HvacMode.OFF)
+            self.assertEqual(plan_cool.space_directives["first_floor"].active_delivery_unit_ids, [])
+            self.assertFalse(plan_cool.producer_directives["odu1"].is_active)
+            self.assertFalse(plan_cool.producer_directives["odu2"].is_active)
+        finally:
+            self.odu1.offline = False
+            self.odu2.offline = False
+
+    def test_freeze_protection_overrides_off_schedule_window_open_and_shared_secondary(self):
+        """Below freeze_protection_temp_f (default 45F), any space calls for heat on all
+        available safe online emitters regardless of OFF schedule, window_open, or shared-zone
+        SECONDARY lockout; disabled cleanly when freeze_protection_temp_f is None."""
+        # 1. OFF schedule (heat_to=None, cool_to=None) + window_open=True at 43F -> emergency HEAT
+        plan_fp = self.coordinator.evaluate_conditions(
+            outdoor_temp=20.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 43.0, "heat_to": None, "cool_to": None, "window_open": True}},
+        )
+        f1_dir = plan_fp.space_directives["first_floor"]
+        self.assertEqual(f1_dir.hvac_mode, HvacMode.HEAT)
+        self.assertEqual(f1_dir.action, HvacAction.HEATING)
+        self.assertEqual(f1_dir.target_temp, 47.0)
+        self.assertEqual(set(f1_dir.active_delivery_unit_ids), {"f1_hydronic", "f1_primary", "f1_cassette"})
+        self.assertEqual(f1_dir.explanation, "Freeze protection")
+
+        # 2. Cold HP lockout (-10F) during freeze protection -> uses boiler only (safe online emitter)
+        plan_fp_cold = self.coordinator.evaluate_conditions(
+            outdoor_temp=-10.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 42.0, "heat_to": None, "cool_to": None}},
+        )
+        self.assertEqual(plan_fp_cold.space_directives["first_floor"].active_delivery_unit_ids, ["f1_hydronic"])
+
+        # 3. Freezing SECONDARY space with OFF PRIMARY opens shared boiler zone z2 (even at -10F)
+        pb = Space(
+            id="pb",
+            name="Primary BR",
+            floor_area_sqft=300.0,
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            emitters=[_fintube_zone_emitter("pb_b", "z2", gpm=3.3)],
+        )
+        gb = Space(
+            id="gb",
+            name="Guest BR",
+            floor_area_sqft=300.0,
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            emitters=[
+                HydronicEmitter(id="gb_b", producer_id="alta150", zone_id="z2"),
+                MiniSplitHead(id="gb_o2", producer_id="odu2", nominal_btu=6000.0),
+            ],
+        )
+        coord_sh = DualFuelCoordinator(SystemTopology(producers=[self.boiler, self.odu2], spaces=[pb, gb]))
+        plan_sh = coord_sh.evaluate_conditions(
+            outdoor_temp=-10.0,
+            tariffs=self.tariffs,
+            spaces={
+                "pb": {"current": 68.0, "heat_to": None, "cool_to": None},
+                "gb": {"current": 43.0, "heat_to": None, "cool_to": None},
+            },
+        )
+        self.assertEqual(plan_sh.space_directives["gb"].action, HvacAction.HEATING)
+        self.assertEqual(plan_sh.space_directives["gb"].active_delivery_unit_ids, ["gb_b"])
+        self.assertIn("z2", plan_sh.producer_directives["alta150"].active_zones)
+
+        # 4. Disabled (freeze_protection_temp_f=None) leaves OFF schedule off at 43F
+        coord_off = DualFuelCoordinator(self.topology, CoordinatorConfig(freeze_protection_temp_f=None))
+        plan_disabled = coord_off.evaluate_conditions(
+            outdoor_temp=20.0,
+            tariffs=self.tariffs,
+            spaces={"first_floor": {"current": 43.0, "heat_to": None, "cool_to": None}},
+        )
+        self.assertEqual(plan_disabled.space_directives["first_floor"].hvac_mode, HvacMode.OFF)
 
 
 if __name__ == "__main__":

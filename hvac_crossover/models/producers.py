@@ -187,6 +187,7 @@ class Producer(ABC):
     producer_type: ProducerType
     nominal_btu: float
     fuel_type: FuelType
+    offline: bool = field(default=False, kw_only=True)
 
     @abstractmethod
     def delivered_cost_per_mmbtu(

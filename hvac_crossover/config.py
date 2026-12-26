@@ -21,6 +21,13 @@ class CoordinatorConfig:
         5.0  # Configurable safety band in °F above operational envelope before lockout
     )
 
+    # Space Freeze-Protection Fail-Safe
+    # When any space drops below this temperature (°F), engage all available safe online
+    # heating emitters regardless of schedule, OFF/COOL mode, or open-window interlocks.
+    # Set to None (or <= 0) to disable.
+    freeze_protection_temp_f: float | None = 45.0
+    freeze_protection_hysteresis_f: float = 2.0
+
     # Operational Interlocks
     passive_ventilation_override: bool = True  # Open window/skylight forces space delivery units to OFF
     enforce_odu_mode_locks: bool = True  # Enforce single-refrigerant mode lock across heads on same ODU

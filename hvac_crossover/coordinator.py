@@ -42,6 +42,8 @@ _REASON_RAPID_RECOVERY = "Rapid recovery"
 _REASON_SUPPORTING_SHARED_ZONE = "Supporting shared zone"
 _REASON_HP_SHORTFALL = "HP capacity shortfall"
 _REASON_BOILER_SHORTFALL = "Boiler capacity shortfall"
+_REASON_FREEZE_PROTECTION = "Freeze protection"
+_REASON_PRODUCER_OFFLINE = "Producer offline"
 _REASON_SHARED_BOILER_UNAVAILABLE = "Shared boiler unavailable"
 _REASON_ODU_CONFLICT = "ODU mode conflict"
 _REASON_IDLE_SATISFIED = "Idle (satisfied)"
@@ -78,6 +80,8 @@ class _EvalContext:
     heating_spaces: list[Space] = field(default_factory=list)
     actively_calling_heat_ids: set[str] = field(default_factory=set)
     plateau_heating_ids: set[str] = field(default_factory=set)
+    freeze_protection_ids: set[str] = field(default_factory=set)
+    freeze_protected_boiler_zones: set[tuple[str, str]] = field(default_factory=set)
     space_losses: dict[str, float] = field(default_factory=dict)
     space_required_rates: dict[str, float] = field(default_factory=dict)
     space_pullups: dict[str, float] = field(default_factory=dict)
@@ -128,6 +132,7 @@ class DualFuelCoordinator:
             topology=self.topology,
             space_conditions=snapshot.spaces,
             candidate_emitters=ctx.candidate_emitters,
+            force_approved_zones=ctx.freeze_protected_boiler_zones,
         )
         for secondary, zone_key, primary_name in vetoed_secondaries:
             self._decide_secondary_space_fallback(
@@ -192,8 +197,8 @@ class DualFuelCoordinator:
             ProducerType.ATMOSPHERIC_BOILER,
             ProducerType.STEAM_BOILER,
         )
-        boilers = [p for p in self.topology.producers if p.producer_type in boiler_types]
-        hps = [p for p in self.topology.producers if isinstance(p, InverterHeatPumpProducer)]
+        boilers = [p for p in self.topology.producers if p.producer_type in boiler_types and not p.offline]
+        hps = [p for p in self.topology.producers if isinstance(p, InverterHeatPumpProducer) and not p.offline]
         if boilers and hps:
             t_cross = self.economics.compute_crossover_temperature(
                 tariffs=snapshot.tariffs,
@@ -207,6 +212,10 @@ class DualFuelCoordinator:
 
     def _assess_initial_demands(self, snapshot: SystemSnapshot, ctx: _EvalContext) -> None:
         """Classify per-space OFF / COOL / HEAT demand and compute heat loss & recovery pull-up."""
+        freeze_thresh = self.config.freeze_protection_temp_f
+        freeze_enabled = freeze_thresh is not None and freeze_thresh > 0.0
+        freeze_hyst = max(0.0, float(self.config.freeze_protection_hysteresis_f))
+
         for space in self.topology.spaces:
             cond = snapshot.spaces.get(space.id)
             ctx.space_indoor_temps[space.id] = cond.current_temp if cond is not None else 68.0
@@ -214,6 +223,37 @@ class DualFuelCoordinator:
                 ctx.candidate_space_modes[space.id] = HvacMode.OFF
                 ctx.candidate_emitters[space.id] = []
                 ctx.target_temps[space.id] = None
+                continue
+
+            if freeze_enabled and freeze_thresh is not None and cond.current_temp < freeze_thresh:
+                freeze_target = max(
+                    freeze_thresh + freeze_hyst,
+                    float(cond.comfort.heat_to) if cond.comfort.heat_to is not None else 0.0,
+                )
+                ctx.freeze_protection_ids.add(space.id)
+                ctx.candidate_space_modes[space.id] = HvacMode.HEAT
+                ctx.target_temps[space.id] = freeze_target
+                ctx.heating_spaces.append(space)
+                ctx.actively_calling_heat_ids.add(space.id)
+                ctx.plateau_heating_ids.add(space.id)
+                ctx.space_override_reasons[space.id] = _REASON_FREEZE_PROTECTION
+                ctx.explanations.append(
+                    f"Space '{space.name}' freeze protection active "
+                    f"({cond.current_temp:.1f}°F < {freeze_thresh:.1f}°F): "
+                    "engaging all available safe heating emitters regardless of schedule."
+                )
+                if snapshot.outdoor_temp is not None:
+                    q_loss = space.estimated_heat_loss_btu_per_hr(cond.current_temp, snapshot.outdoor_temp)
+                    deficit = max(0.0, freeze_target - cond.current_temp)
+                    horizon = max(0.25, self.config.recovery_horizon_hours)
+                    pullup_btu = space.thermal_capacitance_btu_per_f * deficit / horizon
+                    ctx.space_losses[space.id] = q_loss
+                    ctx.space_pullups[space.id] = pullup_btu
+                    ctx.space_required_rates[space.id] = q_loss + pullup_btu
+                else:
+                    ctx.space_losses[space.id] = 0.0
+                    ctx.space_pullups[space.id] = 0.0
+                    ctx.space_required_rates[space.id] = 0.0
                 continue
 
             if cond.window_open and self.config.passive_ventilation_override:
@@ -237,9 +277,26 @@ class DualFuelCoordinator:
                     demands_cool = cond.comfort.cool_to is not None and cond.comfort.heat_to is None
 
             if demands_cool:
-                ctx.candidate_space_modes[space.id] = HvacMode.COOL
-                ctx.target_temps[space.id] = cond.comfort.cool_to
-                ctx.candidate_emitters[space.id] = [e.id for e in space.emitters if isinstance(e, MiniSplitHead)]
+                online_cool_heads = [
+                    e.id
+                    for e in space.emitters
+                    if isinstance(e, MiniSplitHead)
+                    and (prod := self.topology.get_producer(e.producer_id)) is not None
+                    and not prod.offline
+                ]
+                if online_cool_heads:
+                    ctx.candidate_space_modes[space.id] = HvacMode.COOL
+                    ctx.target_temps[space.id] = cond.comfort.cool_to
+                    ctx.candidate_emitters[space.id] = online_cool_heads
+                else:
+                    ctx.candidate_space_modes[space.id] = HvacMode.OFF
+                    ctx.target_temps[space.id] = None
+                    ctx.candidate_emitters[space.id] = []
+                    if any(isinstance(e, MiniSplitHead) for e in space.emitters):
+                        ctx.space_override_reasons[space.id] = _REASON_PRODUCER_OFFLINE
+                        ctx.explanations.append(
+                            f"Space '{space.name}' cooling unavailable: heat pump producer(s) marked offline."
+                        )
                 continue
 
             if demands_heat:
@@ -267,16 +324,19 @@ class DualFuelCoordinator:
         self,
         emitters: Sequence[DeliveryUnit],
     ) -> tuple[list[DeliveryUnit], bool]:
-        """Choose non-ambient-limited emitters when outdoor temperature is unavailable.
+        """Choose non-ambient-limited online emitters when outdoor temperature is unavailable.
 
         Returns `(selected_emitters, fell_back_to_hp)`.
         """
+        online = [
+            e for e in emitters if (prod := self.topology.get_producer(e.producer_id)) is not None and not prod.offline
+        ]
         non_hp = [
-            e for e in emitters if not isinstance(self.topology.get_producer(e.producer_id), InverterHeatPumpProducer)
+            e for e in online if not isinstance(self.topology.get_producer(e.producer_id), InverterHeatPumpProducer)
         ]
         if non_hp:
             return _select_all_of_winning_type(non_hp, non_hp[0]), False
-        hp_heads = [e for e in emitters if isinstance(e, MiniSplitHead)]
+        hp_heads = [e for e in online if isinstance(e, MiniSplitHead)]
         return hp_heads, bool(hp_heads)
 
     def _dispatch_outdoor_unavailable(self, ctx: _EvalContext) -> None:
@@ -285,8 +345,23 @@ class DualFuelCoordinator:
             "Outdoor temperature unavailable; failing safe to non-ambient-limited heating where available."
         )
         for space in ctx.heating_spaces:
+            if space.id in ctx.freeze_protection_ids:
+                selected, _ = self._select_outdoor_unavailable_emitters(space.emitters)
+                ctx.candidate_emitters[space.id] = [e.id for e in selected]
+                if not selected:
+                    ctx.candidate_space_modes[space.id] = HvacMode.OFF
+                for e in selected:
+                    if isinstance(e, HydronicEmitter):
+                        zk = (e.producer_id, e.zone_id)
+                        ctx.requested_boiler_zones.add(zk)
+                        ctx.freeze_protected_boiler_zones.add(zk)
+                continue
             ctx.space_override_reasons[space.id] = _REASON_OUTDOOR_UNAVAILABLE
             selected, fell_back_to_hp = self._select_outdoor_unavailable_emitters(space.emitters)
+            if not selected:
+                ctx.candidate_space_modes[space.id] = HvacMode.OFF
+                ctx.candidate_emitters[space.id] = []
+                continue
             if fell_back_to_hp:
                 ctx.explanations.append(
                     f"Space '{space.name}' has no non-ambient-limited heating source; "
@@ -302,20 +377,22 @@ class DualFuelCoordinator:
         space: Space,
         outdoor_temp_f: float,
     ) -> list[list[DeliveryUnit]]:
-        """Group viable heating delivery units in `space` into mutually exclusive source options.
+        """Group viable online heating delivery units in `space` into mutually exclusive source options.
 
         Returns one option for all viable HP heads (`MiniSplitHead`) plus one option per
-        fossil producer serving `space`.
+        online fossil producer serving `space`.
         """
         safety_band = self.config.heat_pump_min_temp_safety_band_f
         hp_heads: list[DeliveryUnit] = []
         fossil_by_prod: dict[str, list[DeliveryUnit]] = {}
         for emitter in space.emitters:
             prod = self.topology.get_producer(emitter.producer_id)
+            if prod is None or prod.offline:
+                continue
             if isinstance(prod, InverterHeatPumpProducer):
                 if prod.is_within_envelope(outdoor_temp_f, safety_band):
                     hp_heads.append(emitter)
-            elif prod is not None:
+            else:
                 fossil_by_prod.setdefault(emitter.producer_id, []).append(emitter)
 
         options: list[list[DeliveryUnit]] = []
@@ -735,14 +812,14 @@ class DualFuelCoordinator:
         """Populate per-space all-fossil and all-HP counterfactual $/MMBtu rates in `ctx`."""
         safety_band = self.config.heat_pump_min_temp_safety_band_f
 
-        # 1. All-fossil baseline across all eval_spaces that have any fossil emitter
+        # 1. All-fossil baseline across all eval_spaces that have any online fossil emitter
         fossil_spaces: list[Space] = []
         fossil_assigned: dict[str, list[DeliveryUnit]] = {}
         for sp in eval_spaces:
             fossil_by_prod: dict[str, list[DeliveryUnit]] = {}
             for em in sp.emitters:
                 prod = self.topology.get_producer(em.producer_id)
-                if prod is not None and not isinstance(prod, InverterHeatPumpProducer):
+                if prod is not None and not prod.offline and not isinstance(prod, InverterHeatPumpProducer):
                     fossil_by_prod.setdefault(em.producer_id, []).append(em)
             if fossil_by_prod:
                 fossil_spaces.append(sp)
@@ -774,7 +851,7 @@ class DualFuelCoordinator:
                 if c != float("inf") and c >= 0.0:
                     ctx.space_fossil_baseline_costs[sp.id] = round(c, 4)
 
-        # 2. All-HP baseline across all eval_spaces that have any HP emitter
+        # 2. All-HP baseline across all eval_spaces that have any online HP emitter
         hp_viable_spaces: list[Space] = []
         hp_assigned: dict[str, list[DeliveryUnit]] = {}
         hp_locked_spaces: list[Space] = []
@@ -783,7 +860,8 @@ class DualFuelCoordinator:
                 em
                 for em in sp.emitters
                 if isinstance(em, MiniSplitHead)
-                and isinstance(self.topology.get_producer(em.producer_id), InverterHeatPumpProducer)
+                and isinstance((prod := self.topology.get_producer(em.producer_id)), InverterHeatPumpProducer)
+                and not prod.offline
             ]
             if not all_heads:
                 continue
@@ -907,15 +985,56 @@ class DualFuelCoordinator:
 
         for space in ctx.heating_spaces:
             cond = snapshot.spaces[space.id]
+            if space.id in ctx.freeze_protection_ids:
+                all_safe = self._viable_heating_emitters_for_space(
+                    space,
+                    outdoor_temp_f,
+                    ctx.actively_calling_heat_ids,
+                    allow_shared_secondary=True,
+                )
+                if all_safe:
+                    best_cost = opt_costs.get(space.id, 0.0)
+                    best_eff = opt_cops.get(space.id, 0.0)
+                    ctx.space_costs[space.id] = round(best_cost, 4)
+                    ctx.space_optimal_costs[space.id] = round(best_cost, 4)
+                    ctx.space_cops[space.id] = round(best_eff, 2)
+                    ctx.optimal_emitters[space.id] = [e.id for e in (best_assigned.get(space.id) or all_safe)]
+                    ctx.candidate_emitters[space.id] = [e.id for e in all_safe]
+                    for e in all_safe:
+                        if isinstance(e, HydronicEmitter):
+                            zk = (e.producer_id, e.zone_id)
+                            ctx.requested_boiler_zones.add(zk)
+                            ctx.freeze_protected_boiler_zones.add(zk)
+                else:
+                    ctx.candidate_space_modes[space.id] = HvacMode.OFF
+                    ctx.candidate_emitters[space.id] = []
+                    ctx.explanations.append(
+                        f"Space '{space.name}' freeze protection active but no safe online heating emitters available."
+                    )
+                continue
+
             chosen_emitters = best_assigned.get(space.id)
             if not chosen_emitters:
                 ctx.candidate_space_modes[space.id] = HvacMode.OFF
                 ctx.candidate_emitters[space.id] = []
-                ctx.space_override_reasons[space.id] = _REASON_HP_LOCKOUT
-                ctx.explanations.append(
-                    f"Space '{space.name}' heating unavailable: all delivery units locked out "
-                    f"due to low outdoor temperature ({outdoor_temp_f:.1f}°F)."
+                any_offline = any(
+                    (p := self.topology.get_producer(e.producer_id)) is not None and p.offline for e in space.emitters
                 )
+                if any_offline and not any(
+                    isinstance((p := self.topology.get_producer(e.producer_id)), InverterHeatPumpProducer)
+                    and not p.offline
+                    for e in space.emitters
+                ):
+                    ctx.space_override_reasons[space.id] = _REASON_PRODUCER_OFFLINE
+                    ctx.explanations.append(
+                        f"Space '{space.name}' heating unavailable: all heating producer(s) are offline or unavailable."
+                    )
+                else:
+                    ctx.space_override_reasons[space.id] = _REASON_HP_LOCKOUT
+                    ctx.explanations.append(
+                        f"Space '{space.name}' heating unavailable: all delivery units locked out "
+                        f"due to low outdoor temperature ({outdoor_temp_f:.1f}°F)."
+                    )
                 continue
 
             best_cost = opt_costs.get(space.id, 0.0)
@@ -1230,17 +1349,27 @@ class DualFuelCoordinator:
             emitter_ids = ctx.candidate_emitters.get(space.id, [])
             target = ctx.target_temps.get(space.id)
 
-            if cond and cond.window_open and self.config.passive_ventilation_override:
+            if (
+                cond
+                and cond.window_open
+                and self.config.passive_ventilation_override
+                and space.id not in ctx.freeze_protection_ids
+            ):
                 action = HvacAction.PASSIVE_VENTILATION
                 final_mode = HvacMode.OFF
                 emitter_ids = []
             elif final_mode == HvacMode.HEAT:
-                action = (
-                    HvacAction.IDLE
-                    if cond
-                    and cond.comfort.is_satisfied_heating(cond.current_temp, self.config.deadband_maintenance_buffer_f)
-                    else HvacAction.HEATING
-                )
+                if space.id in ctx.freeze_protection_ids and emitter_ids:
+                    action = HvacAction.HEATING
+                else:
+                    action = (
+                        HvacAction.IDLE
+                        if cond
+                        and cond.comfort.is_satisfied_heating(
+                            cond.current_temp, self.config.deadband_maintenance_buffer_f
+                        )
+                        else HvacAction.HEATING
+                    )
             elif final_mode in (HvacMode.COOL, HvacMode.DRY):
                 action = (
                     HvacAction.IDLE
@@ -1301,6 +1430,17 @@ class DualFuelCoordinator:
         odu_operational_modes: dict[str, HvacMode] = {}
 
         for producer in self.topology.producers:
+            if producer.offline:
+                if isinstance(producer, InverterHeatPumpProducer):
+                    odu_operational_modes[producer.id] = HvacMode.OFF
+                producer_directives[producer.id] = ProducerDirective(
+                    producer_id=producer.id,
+                    operational_mode=HvacMode.OFF,
+                    is_active=False,
+                )
+                ctx.explanations.append(f"Producer '{producer.name}' is marked offline; excluded from dispatch.")
+                continue
+
             if isinstance(producer, InverterHeatPumpProducer):
                 if snapshot.outdoor_temp is not None and not producer.is_within_envelope(
                     snapshot.outdoor_temp, self.config.heat_pump_min_temp_safety_band_f
@@ -1529,16 +1669,22 @@ class DualFuelCoordinator:
         space: Space,
         outdoor_temp_f: float,
         actively_calling_heat_ids: set[str],
+        *,
+        allow_shared_secondary: bool = False,
     ) -> list[DeliveryUnit]:
-        """Return all heating delivery units in `space` currently within safe operating envelopes."""
+        """Return all online heating delivery units in `space` currently within safe operating envelopes."""
         viable: list[DeliveryUnit] = []
         for emitter in space.emitters:
             producer = self.topology.get_producer(emitter.producer_id)
+            if producer is None or producer.offline:
+                continue
             if isinstance(producer, InverterHeatPumpProducer):
                 if producer.is_within_envelope(outdoor_temp_f, self.config.heat_pump_min_temp_safety_band_f):
                     viable.append(emitter)
             elif isinstance(emitter, HydronicEmitter):
-                if self._is_hydronic_zone_available_for_coalition(space, emitter, actively_calling_heat_ids):
+                if allow_shared_secondary or self._is_hydronic_zone_available_for_coalition(
+                    space, emitter, actively_calling_heat_ids
+                ):
                     viable.append(emitter)
             else:
                 viable.append(emitter)

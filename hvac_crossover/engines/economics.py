@@ -47,7 +47,7 @@ def compute_space_hp_capacity_btu(
         if not isinstance(emitter, MiniSplitHead):
             continue
         odu = topology.get_producer(emitter.producer_id)
-        if not isinstance(odu, InverterHeatPumpProducer):
+        if not isinstance(odu, InverterHeatPumpProducer) or odu.offline:
             continue
         if safety_band_f is not None and not odu.is_within_envelope(outdoor_temp_f, safety_band_f):
             continue
@@ -84,7 +84,7 @@ def compute_odu_load_fractions(
     odu_load_fractions: dict[str, float] = {}
 
     for prod in topology.producers:
-        if not isinstance(prod, InverterHeatPumpProducer):
+        if not isinstance(prod, InverterHeatPumpProducer) or prod.offline:
             continue
         if target_odu_ids is not None and prod.id not in target_odu_ids:
             continue
@@ -128,7 +128,7 @@ def compute_odu_load_fractions(
                 if allowed_ids is not None and e.id not in allowed_ids:
                     continue
                 head_odu = topology.get_producer(e.producer_id)
-                if not isinstance(head_odu, InverterHeatPumpProducer):
+                if not isinstance(head_odu, InverterHeatPumpProducer) or head_odu.offline:
                     continue
                 if safety_band_f is not None and not head_odu.is_within_envelope(
                     outdoor_temp_f, safety_band_f=safety_band_f
@@ -527,6 +527,8 @@ class EconomicsEngine:
     ) -> tuple[float, float]:
         """Returns (delivered_cost_per_mmbtu, effective_cop_or_efficiency) for a delivery unit."""
         producer = topology.get_producer(delivery_unit.producer_id)
+        if producer is None or producer.offline:
+            return float("inf"), 0.0
 
         if isinstance(producer, InverterHeatPumpProducer):
             if not producer.is_within_envelope(outdoor_temp_f, safety_band_f=safety_band_f):
