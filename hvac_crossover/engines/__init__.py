@@ -1,4 +1,4 @@
-"""Specialized evaluation engines for hybrid_hvac."""
+"""Specialized evaluation engines for hvac_crossover."""
 
 from .arbitrator import ArbitratorEngine
 from .economics import EconomicsEngine

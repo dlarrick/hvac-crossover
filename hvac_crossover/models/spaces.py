@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from .delivery import DeliveryUnit
 from .enums import RecoveryMode, SharedBoilerRole
+from .producers import interpolate_points
 
 # Whole-house gross UA per sq ft (BTU/(hr-°F-sqft)) anchored to Manual J / ASHRAE / PHIUS benchmarks:
 # - UA: Overall heat-loss coefficient (envelope conduction A/R + air infiltration) in BTU/(hr-°F),
@@ -35,18 +36,6 @@ THERMAL_MASS_ANCHORS: tuple[tuple[float, float], ...] = (
 
 # Conservative baseline internal heat gains (appliances, lighting, occupants)
 DEFAULT_INTERNAL_GAIN_BTU_PER_HR_SQFT: float = 1.0
-
-
-def _interpolate_anchors(value: float, anchors: tuple[tuple[float, float], ...]) -> float:
-    """Clamp `value` to the anchor domain and linearly interpolate between adjacent knots."""
-    lo_x, _ = anchors[0]
-    hi_x, hi_y = anchors[-1]
-    clamped = max(lo_x, min(hi_x, float(value)))
-    for (x0, y0), (x1, y1) in zip(anchors, anchors[1:]):
-        if clamped <= x1:
-            t = (clamped - x0) / (x1 - x0)
-            return y0 + t * (y1 - y0)
-    return hi_y
 
 
 @dataclass(frozen=True)
@@ -130,7 +119,7 @@ class Space:
         derived from the 1-10 envelope_score using a non-linear piecewise curve
         anchored to Manual J / ASHRAE / PHIUS whole-house benchmarks.
         """
-        return self.floor_area_sqft * _interpolate_anchors(self.envelope_score, ENVELOPE_UA_ANCHORS)
+        return self.floor_area_sqft * interpolate_points(ENVELOPE_UA_ANCHORS, float(self.envelope_score))
 
     @property
     def thermal_capacitance_btu_per_f(self) -> float:
@@ -143,7 +132,7 @@ class Space:
         """
         # Air mass: ~0.018 BTU/cuft-°F
         air_mass = self.volume_cuft * 0.018
-        multiplier = _interpolate_anchors(self.thermal_mass, THERMAL_MASS_ANCHORS)
+        multiplier = interpolate_points(THERMAL_MASS_ANCHORS, float(self.thermal_mass))
         # Scale capacitance upward for thermally coupled stairwell/hallway mass (load_factor > 1.0),
         # without shrinking a sheltered interior room's own structural thermal mass below 1.0x.
         return air_mass * multiplier * max(1.0, float(self.load_factor))

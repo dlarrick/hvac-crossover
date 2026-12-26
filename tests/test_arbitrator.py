@@ -157,7 +157,7 @@ class TestArbitratorEngine(unittest.TestCase):
             "p_br": SpaceCondition(current_temp=68.0, comfort=ComfortRange(heat_to=68.0)),
             "g_rm": SpaceCondition(current_temp=60.0, comfort=ComfortRange(heat_to=65.0)),
         }
-        approved, vetoed, exp = self.arbitrator.arbitrate_shared_boiler_zones(
+        approved, vetoed = self.arbitrator.arbitrate_shared_boiler_zones(
             requested_boiler_zones=requested_zones,
             topology=shared_topology,
             space_conditions=conditions,
@@ -172,13 +172,60 @@ class TestArbitratorEngine(unittest.TestCase):
             "p_br": SpaceCondition(current_temp=64.0, comfort=ComfortRange(heat_to=68.0)),
             "g_rm": SpaceCondition(current_temp=60.0, comfort=ComfortRange(heat_to=65.0)),
         }
-        approved2, vetoed2, exp2 = self.arbitrator.arbitrate_shared_boiler_zones(
+        approved2, vetoed2 = self.arbitrator.arbitrate_shared_boiler_zones(
             requested_boiler_zones={("boiler", "z2")},
             topology=shared_topology,
             space_conditions=conditions_primary_calls,
         )
         self.assertIn(("boiler", "z2"), approved2)
         self.assertEqual(len(vetoed2), 0)
+
+    def test_odu_conflict_secondary_does_not_divert_on_unverified_primary_cold_soak(self):
+        # PRIMARY reports 64°F from cold-soaked off thermistor with confidence range (64, 70) -> NOT verified calling
+        primary = Space(
+            id="p_br",
+            name="Primary BR",
+            emitters=[HydronicEmitter(id="p_base", producer_id="boiler", zone_id="z2")],
+            shared_boiler_role=SharedBoilerRole.PRIMARY,
+            priority=5,
+        )
+        guest = Space(
+            id="g_rm",
+            name="Guest Room",
+            emitters=[
+                MiniSplitHead(id="g_head", producer_id="odu1"),
+                HydronicEmitter(id="g_base", producer_id="boiler", zone_id="z2"),
+            ],
+            shared_boiler_role=SharedBoilerRole.SECONDARY,
+            priority=4,
+        )
+        loft = Space(
+            id="loft",
+            name="Loft",
+            emitters=[MiniSplitHead(id="loft_head", producer_id="odu1")],
+            priority=6,
+        )
+        topo = SystemTopology(producers=[self.odu1, self.boiler], spaces=[primary, guest, loft])
+        modes, emitters, boiler_zones, _ = self.arbitrator.arbitrate_odu_modes(
+            requested_space_modes={"loft": HvacMode.COOL, "g_rm": HvacMode.HEAT, "p_br": HvacMode.OFF},
+            topology=topo,
+            space_conditions={
+                "loft": SpaceCondition(current_temp=75.0, comfort=ComfortRange(cool_to=70.0)),
+                "g_rm": SpaceCondition(current_temp=63.0, comfort=ComfortRange(heat_to=68.0)),
+                "p_br": SpaceCondition(
+                    current_temp=64.0,
+                    comfort=ComfortRange(heat_to=68.0),
+                    temp_confidence_range=(64.0, 70.0),
+                ),
+            },
+            candidate_emitters={"loft": ["loft_head"], "g_rm": ["g_head"], "p_br": []},
+            requested_boiler_zones=set(),
+        )
+        # Guest Room cannot divert to shared zone z2 because PRIMARY is not verified calling
+        self.assertNotIn(("boiler", "z2"), boiler_zones)
+        self.assertEqual(modes["loft"], HvacMode.COOL)
+        self.assertEqual(modes["g_rm"], HvacMode.OFF)
+        self.assertEqual(emitters["g_rm"], [])
 
 
 if __name__ == "__main__":

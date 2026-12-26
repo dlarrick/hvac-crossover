@@ -17,10 +17,10 @@ class SystemTopology:
     producers: list[Producer] = field(default_factory=list)
     spaces: list[Space] = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self._validate()
 
-    def _validate(self):
+    def _validate(self) -> None:
         # 1. Validate Producer IDs
         prod_ids = set()
         for p in self.producers:

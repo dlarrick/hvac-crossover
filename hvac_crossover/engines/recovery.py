@@ -3,7 +3,6 @@
 from ..config import CoordinatorConfig
 from ..models.enums import SystemPhase
 from ..models.spaces import Space, SpaceCondition
-from ..models.topology import SystemTopology
 
 
 class RecoveryEngine:
@@ -12,7 +11,7 @@ class RecoveryEngine:
     from steady-state plateau maintenance.
     """
 
-    def __init__(self, config: CoordinatorConfig):
+    def __init__(self, config: CoordinatorConfig) -> None:
         self.config = config
 
     def is_space_in_recovery(self, condition: SpaceCondition) -> bool:
@@ -51,7 +50,6 @@ class RecoveryEngine:
     def determine_system_phase(
         self,
         spaces: dict[str, SpaceCondition],
-        topology: SystemTopology,
     ) -> SystemPhase:
         """
         Determines the dominant macro-system phase across all spaces.

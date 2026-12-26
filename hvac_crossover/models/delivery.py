@@ -2,9 +2,19 @@
 
 from abc import ABC
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict
 
 from .enums import EmitterType
+
+
+class HydronicEmitterSpec(TypedDict):
+    """Nominal hydronic design operating specs per emitter type."""
+
+    design_water_temp_f: float
+    design_delta_t_f: float
+    design_gpm: float
+    odr_temp_range: tuple[float, float]
+
 
 # Fitted power-law constants for standard 3/4" residential fin-tube baseboard
 # (Slant/Fin Fine/Line 30 I=B=R ratings, 110-180°F AWT at 65°F entering air):
@@ -21,7 +31,7 @@ HYDRONIC_EMITTER_EXPONENTS: dict[EmitterType, float] = {
     EmitterType.HYDRO_AIR: 1.0,
 }
 
-HYDRONIC_EMITTER_CHARACTERISTICS: dict[EmitterType, dict[str, Any]] = {
+HYDRONIC_EMITTER_CHARACTERISTICS: dict[EmitterType, HydronicEmitterSpec] = {
     EmitterType.FIN_TUBE_BASEBOARD: {
         "design_water_temp_f": 160.0,
         "design_delta_t_f": 20.0,
@@ -76,7 +86,7 @@ class MiniSplitHead(DeliveryUnit):
     nominal_btu: float = 12000.0
     unconditioned_line_length_ft: float = 0.0
 
-    def effective_cop(self, base_cop: float, outdoor_temp_f: float, indoor_temp_f: float = 68.0) -> float:
+    def effective_cop(self, base_cop: float, outdoor_temp_f: float) -> float:
         """
         Adjusts COP for convective thermal loss along unconditioned line runs
         (e.g., lines passing through freezing attics or exterior chases in winter).

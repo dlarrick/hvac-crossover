@@ -6,7 +6,6 @@ from hvac_crossover.config import CoordinatorConfig
 from hvac_crossover.engines.recovery import RecoveryEngine
 from hvac_crossover.models.enums import SystemPhase
 from hvac_crossover.models.spaces import ComfortRange, Space, SpaceCondition
-from hvac_crossover.models.topology import SystemTopology
 
 
 class TestRecoveryEngine(unittest.TestCase):
@@ -52,21 +51,20 @@ class TestRecoveryEngine(unittest.TestCase):
 
     def test_system_phase_determination(self):
         comfort = ComfortRange(heat_to=68.0)
-        topology = SystemTopology(spaces=[self.space])
 
         # Active recovery in occupied space
         spaces_recovery = {"primary_br": SpaceCondition(current_temp=63.0, comfort=comfort, occupied=True)}
-        phase1 = self.recovery.determine_system_phase(spaces_recovery, topology)
+        phase1 = self.recovery.determine_system_phase(spaces_recovery)
         self.assertEqual(phase1, SystemPhase.SETBACK_RECOVERY)
 
         # Plateau maintenance
         spaces_plateau = {"primary_br": SpaceCondition(current_temp=67.5, comfort=comfort, occupied=True)}
-        phase2 = self.recovery.determine_system_phase(spaces_plateau, topology)
+        phase2 = self.recovery.determine_system_phase(spaces_plateau)
         self.assertEqual(phase2, SystemPhase.PLATEAU_MAINTENANCE)
 
         # Passive ventilation
         spaces_vent = {"primary_br": SpaceCondition(current_temp=68.0, comfort=comfort, window_open=True)}
-        phase3 = self.recovery.determine_system_phase(spaces_vent, topology)
+        phase3 = self.recovery.determine_system_phase(spaces_vent)
         self.assertEqual(phase3, SystemPhase.PASSIVE_VENTILATION)
 
     def test_envelope_score_and_thermal_mass_scaling(self):

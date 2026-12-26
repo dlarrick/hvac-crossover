@@ -1,8 +1,10 @@
 """Dispatch plan and diagnostic outputs produced by the coordinator evaluation."""
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from .enums import CondensingState, HvacAction, HvacMode, RecoveryMode, SystemPhase
+from .serialization import serialize_dataclass
 
 
 @dataclass
@@ -20,6 +22,10 @@ class SpaceDirective:
     recovery_mode: RecoveryMode = RecoveryMode.AUTO
     in_recovery: bool = False
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize directive to a JSON-safe dictionary."""
+        return serialize_dataclass(self)
+
 
 @dataclass
 class ProducerDirective:
@@ -36,6 +42,24 @@ class ProducerDirective:
     condensing_state: CondensingState | None = None
     boiler_call_minutes: float | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize directive to a JSON-safe dictionary."""
+        return serialize_dataclass(self)
+
+    def to_live_boiler_dict(self) -> dict[str, Any]:
+        """Serialize live hydronic telemetry fields for diagnostics/snapshots."""
+        return serialize_dataclass(
+            self,
+            include=(
+                "is_active",
+                "boiler_call_minutes",
+                "estimated_supply_temp_f",
+                "estimated_return_temp_f",
+                "estimated_efficiency",
+                "condensing_state",
+            ),
+        )
+
 
 @dataclass
 class Diagnostics:
@@ -43,7 +67,7 @@ class Diagnostics:
 
     economic_crossover_temp: float
     system_phase: SystemPhase
-    odu_modes: dict[str, str] = field(default_factory=dict)
+    odu_modes: dict[str, HvacMode] = field(default_factory=dict)
     space_costs_per_mmbtu: dict[str, float] = field(default_factory=dict)
     space_cops: dict[str, float] = field(default_factory=dict)
     space_crossover_temps: dict[str, float] = field(default_factory=dict)
@@ -56,6 +80,25 @@ class Diagnostics:
     outdoor_temp_unavailable: bool = False
     explanations: list[str] = field(default_factory=list)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize full diagnostics to a JSON-safe dictionary."""
+        return serialize_dataclass(self)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Serialize the concise runtime diagnostic summary used by integrations."""
+        return serialize_dataclass(
+            self,
+            include=(
+                "economic_crossover_temp",
+                "system_phase",
+                "outdoor_temp_unavailable",
+                "odu_modes",
+                "odu_load_fractions",
+                "space_crossover_temps",
+                "explanations",
+            ),
+        )
+
 
 @dataclass
 class DispatchPlan:
@@ -67,3 +110,7 @@ class DispatchPlan:
     space_directives: dict[str, SpaceDirective]
     producer_directives: dict[str, ProducerDirective]
     diagnostics: Diagnostics
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the full dispatch plan to a JSON-safe dictionary."""
+        return serialize_dataclass(self)
