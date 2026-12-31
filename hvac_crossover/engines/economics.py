@@ -279,7 +279,7 @@ class EconomicsEngine:
         fuel_type = getattr(boiler, "fuel_type", FuelType.NATURAL_GAS)
         fuel_input_cost = tariffs.fuel_cost_per_mmbtu_input(fuel_type)
         if fuel_input_cost <= 0.0:
-            fuel_input_cost = tariffs.gas_cost_per_mmbtu_input
+            return float("inf") if elec_cost > 0.0 else 0.0
         return (elec_cost / MMBTU_PER_KWH) * boiler_eff / fuel_input_cost
 
     def compute_crossover_temperature(
@@ -416,13 +416,17 @@ class EconomicsEngine:
                 f_tel["room_temps_by_zone"] = rt_map
                 if ctx.boiler_call_minutes and e.producer_id in ctx.boiler_call_minutes:
                     f_tel["boiler_call_minutes"] = float(ctx.boiler_call_minutes[e.producer_id])
+            fossil_load_btu = eval_load_btu
+            if ctx.part_load and ctx.boiler_coalition_spaces and e.producer_id in ctx.boiler_coalition_spaces:
+                coal_spaces = ctx.boiler_coalition_spaces[e.producer_id]
+                fossil_load_btu = sum(ctx.space_req_btu(sp, temp_f) for sp in coal_spaces)
             fuel_costs.append(
                 self.evaluate_delivery_unit_cost(
                     delivery_unit=e,
                     outdoor_temp_f=temp_f,
                     tariffs=ctx.tariffs,
                     topology=ctx.topology,
-                    load_btu=eval_load_btu,
+                    load_btu=fossil_load_btu,
                     telemetry=f_tel,
                     part_load=ctx.part_load,
                 )[0]

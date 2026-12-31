@@ -40,6 +40,7 @@ hvac-crossover/
 │   ├── test_economics.py           # Marginal costs, efficiency curves, cycling deratings
 │   ├── test_generic_profiles.py    # Baseline profile validation and interpolation
 │   ├── test_hydronic_recovery.py   # Demand-ramp hydronics, hybrid zones, load-dependent COP, boiler coalitions, shortfall & rapid recovery
+│   ├── test_problem_space_invariants.py # Universal DispatchPlan oracle, safety/arbitration/furnace/tariff matrices, continuity & thermal trajectories
 │   ├── test_recovery.py            # Setback recovery detection and thermal energy math
 │   └── test_serialization.py       # Dataclass serialization, project_mapping, model .to_dict(), and TOU current_hour tests
 ├── docs/                           # Technical analysis & visual test artifacts

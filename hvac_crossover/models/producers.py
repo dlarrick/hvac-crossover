@@ -60,6 +60,8 @@ def interpolate_points(
 
     for (x1, y1), (x2, y2) in zip(sorted_pts, sorted_pts[1:]):
         if x1 <= x <= x2:
+            if x2 == x1:
+                return 0.5 * (y1 + y2)
             return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
 
     return sorted_pts[-1][1]
@@ -836,19 +838,20 @@ class ProducerProfileFactory:
         part_cop = (
             {float(k): float(v) for k, v in perf.get("part_load_cop", {}).items()} if "part_load_cop" in perf else None
         )
-        raw_derate = (
-            perf.get("capacity_percentage") or perf.get("max_capacity_percentage") or perf.get("max_capacity_btu", {})
-        )
+        pct_derate = perf.get("capacity_percentage") or perf.get("max_capacity_percentage")
+        btu_derate = perf.get("max_capacity_btu")
         derate_curve: dict[float, float] = {}
-        if raw_derate:
-            sample_max = max(float(v) for v in raw_derate.values())
-            if sample_max > 100.0:
-                ref_val = float(raw_derate.get("47", raw_derate.get(47.0, sample_max)))
-                derate_curve = {float(k): float(v) / ref_val for k, v in raw_derate.items()}
-            elif sample_max > 1.5:
-                derate_curve = {float(k): float(v) / 100.0 for k, v in raw_derate.items()}
+        if pct_derate:
+            sample_max = max(float(v) for v in pct_derate.values())
+            if sample_max > 1.5:
+                derate_curve = {float(k): float(v) / 100.0 for k, v in pct_derate.items()}
             else:
-                derate_curve = {float(k): float(v) for k, v in raw_derate.items()}
+                derate_curve = {float(k): float(v) for k, v in pct_derate.items()}
+        elif btu_derate:
+            sample_max = max(float(v) for v in btu_derate.values())
+            ref_val = float(btu_derate.get("47", btu_derate.get(47.0, sample_max)))
+            if ref_val > 0.0:
+                derate_curve = {float(k): float(v) / ref_val for k, v in btu_derate.items()}
 
         raw_min_temp = data.get("min_operational_temp_f", data.get("min_operating_temp_f"))
         min_temp_f = float(raw_min_temp) if raw_min_temp is not None else -4.0

@@ -156,20 +156,34 @@ def solve_elements_output_and_delta_t(
         return 0.0, 0.0
 
     max_dt = max(0.0, supply_temp_f - room_temp_f)
-    dt = min(10.0, max_dt)
-    q_total = 0.0
-    for _ in range(30):
-        awt = supply_temp_f - (dt / 2.0)
-        q_total = sum(el.output_btu_per_hr(awt, room_temp_f) for el in elements)
-        dt_new = min(max_dt, q_total / (500.0 * gpm))
-        if abs(dt_new - dt) < 0.01:
-            dt = dt_new
+    # f(dt) = Q(T_sup - dt/2) / (500 * gpm) - dt is strictly decreasing in dt.
+    # Bisection converges monotonically even across discontinuous kickspace aquastat cut-ins.
+    lo = 0.0
+    hi = max_dt
+    for _ in range(32):
+        mid = 0.5 * (lo + hi)
+        awt = supply_temp_f - (mid / 2.0)
+        q_mid = sum(el.output_btu_per_hr(awt, room_temp_f) for el in elements)
+        if q_mid / (500.0 * gpm) > mid:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 0.005:
             break
-        dt = 0.5 * dt + 0.5 * dt_new
 
-    awt = supply_temp_f - (dt / 2.0)
-    q_total = sum(el.output_btu_per_hr(awt, room_temp_f) for el in elements)
-    dt = min(max_dt, q_total / (500.0 * gpm))
+    dt = 0.5 * (lo + hi)
+    awt_lo = supply_temp_f - (lo / 2.0)
+    awt_hi = supply_temp_f - (hi / 2.0)
+    q_lo = sum(el.output_btu_per_hr(awt_lo, room_temp_f) for el in elements)
+    q_hi = sum(el.output_btu_per_hr(awt_hi, room_temp_f) for el in elements)
+    # At a discontinuous aquastat threshold, the physical loop cycles to maintain
+    # energy balance Q == 500 * gpm * dt bounded between q_hi and q_lo.
+    q_balance = 500.0 * gpm * dt
+    if q_hi <= q_balance <= q_lo:
+        q_total = q_balance
+    else:
+        q_total = min(q_lo, 500.0 * gpm * max_dt)
+        dt = min(max_dt, q_total / (500.0 * gpm))
     return q_total, dt
 
 

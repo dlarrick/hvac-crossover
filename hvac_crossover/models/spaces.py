@@ -212,3 +212,15 @@ class SpaceCondition:
     def verified_demands_cool(self) -> bool:
         """True if space has a verified cooling deficit even at the lower confidence bound."""
         return self.verified_cool_deficit() > 0.0
+
+    def verified_maintains_cool(self, buffer: float = 0.5) -> bool:
+        """True if space is actively cooling or maintaining plateau inside `buffer`,
+        accounting for lower temperature uncertainty when degraded."""
+        if self.comfort.cool_to is None:
+            return False
+        if self.temp_confidence_range is None:
+            lower_temp = self.current_temp
+        else:
+            t_low, t_high = self.temp_confidence_range
+            lower_temp = min(self.current_temp, float(t_low), float(t_high))
+        return not self.comfort.is_satisfied_cooling(lower_temp, buffer)
