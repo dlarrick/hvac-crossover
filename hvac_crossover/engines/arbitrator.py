@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import overload
 
 from ..config import CoordinatorConfig
-from ..models.delivery import HydronicEmitter, MiniSplitHead
+from ..models.delivery import DeliveryUnit, FurnaceRegister, HydronicEmitter, MiniSplitHead
 from ..models.enums import HvacMode, SharedBoilerRole
 from ..models.producers import InverterHeatPumpProducer
 from ..models.spaces import Space, SpaceCondition
@@ -56,23 +56,32 @@ def _collect_odu_heads(
     return heating_heads, cooling_heads
 
 
-def _usable_hydronic_emitters(
+def _usable_fossil_emitters(
     space: Space,
     topology: SystemTopology,
     space_conditions: dict[str, SpaceCondition],
-) -> list[HydronicEmitter]:
-    """Return hydronic emitters in `space` physically usable during an ODU conflict."""
-    usable: list[HydronicEmitter] = []
+    passive_ventilation_override: bool = True,
+) -> list[DeliveryUnit]:
+    """Return fossil emitters (hydronic or furnace) in `space` physically usable during an ODU conflict."""
+    usable: list[DeliveryUnit] = []
     for emitter in space.emitters:
-        if not isinstance(emitter, HydronicEmitter):
+        if not isinstance(emitter, HydronicEmitter | FurnaceRegister):
             continue
         prod = topology.get_producer(emitter.producer_id)
         if prod is None or prod.offline:
             continue
-        shared = topology.get_shared_hydronic_spaces(emitter.producer_id, emitter.zone_id)
-        if len(shared) > 1 and space.shared_boiler_role == SharedBoilerRole.SECONDARY:
-            primaries = [p for p in shared if p.shared_boiler_role == SharedBoilerRole.PRIMARY]
-            if any(p.id in space_conditions and space_conditions[p.id].verified_demands_heat() for p in primaries):
+        if isinstance(emitter, HydronicEmitter):
+            shared = topology.get_shared_hydronic_spaces(emitter.producer_id, emitter.zone_id)
+            if len(shared) > 1 and space.shared_boiler_role == SharedBoilerRole.SECONDARY:
+                primaries = [p for p in shared if p.shared_boiler_role == SharedBoilerRole.PRIMARY]
+                if any(
+                    p.id in space_conditions
+                    and not (passive_ventilation_override and space_conditions[p.id].window_open)
+                    and space_conditions[p.id].verified_demands_heat()
+                    for p in primaries
+                ):
+                    usable.append(emitter)
+            else:
                 usable.append(emitter)
         else:
             usable.append(emitter)
@@ -98,6 +107,7 @@ class ArbitratorEngine:
         space_conditions: dict[str, SpaceCondition],
         candidate_emitters: None = None,
         requested_boiler_zones: None = None,
+        freeze_protection_ids: set[str] | None = None,
     ) -> tuple[dict[str, HvacMode], list[str]]: ...
 
     @overload
@@ -108,6 +118,7 @@ class ArbitratorEngine:
         space_conditions: dict[str, SpaceCondition],
         candidate_emitters: dict[str, list[str]],
         requested_boiler_zones: set[tuple[str, str]] | None = None,
+        freeze_protection_ids: set[str] | None = None,
     ) -> tuple[dict[str, HvacMode], dict[str, list[str]], set[tuple[str, str]], list[str]]: ...
 
     def arbitrate_odu_modes(
@@ -117,6 +128,7 @@ class ArbitratorEngine:
         space_conditions: dict[str, SpaceCondition],
         candidate_emitters: dict[str, list[str]] | None = None,
         requested_boiler_zones: set[tuple[str, str]] | None = None,
+        freeze_protection_ids: set[str] | None = None,
     ) -> (
         tuple[dict[str, HvacMode], list[str]]
         | tuple[dict[str, HvacMode], dict[str, list[str]] | None, set[tuple[str, str]], list[str]]
@@ -147,6 +159,7 @@ class ArbitratorEngine:
                 resolved_emitters=resolved_emitters,
                 resolved_boiler_zones=resolved_boiler_zones,
                 explanations=explanations,
+                freeze_protection_ids=freeze_protection_ids or set(),
             )
 
         if candidate_emitters is None and requested_boiler_zones is None:
@@ -165,10 +178,23 @@ class ArbitratorEngine:
         resolved_emitters: dict[str, list[str]] | None,
         resolved_boiler_zones: set[tuple[str, str]],
         explanations: list[str],
+        freeze_protection_ids: set[str],
     ) -> None:
         """Resolve an opposing heat vs. cool request conflict on a single ODU."""
 
+        # Emergency freeze protection unconditionally overrides cooling on the same ODU
+        if any(s.id in freeze_protection_ids for s, _ in heating_heads):
+            for s, head in cooling_heads:
+                _yield_head(s, head, resolved_modes, resolved_emitters)
+                explanations.append(
+                    f"ODU Mode Conflict on '{odu_id}': Head '{head.id}' in Space '{s.name}' cooling paused; "
+                    "freeze protection heating prioritized on shared ODU."
+                )
+            return
+
         def is_in_deadband(sp: Space) -> bool:
+            if sp.id in freeze_protection_ids:
+                return False
             c = space_conditions.get(sp.id)
             return bool(c) and not c.verified_demands_heat() and not c.verified_demands_cool()
 
@@ -199,24 +225,31 @@ class ArbitratorEngine:
             has_other_active_emitter = resolved_emitters is not None and any(
                 e_id != head.id for e_id in resolved_emitters.get(s.id, [])
             )
-            usable_hydronic = _usable_hydronic_emitters(s, topology, space_conditions)
+            usable_fossil = _usable_fossil_emitters(
+                s,
+                topology,
+                space_conditions,
+                passive_ventilation_override=self.config.passive_ventilation_override,
+            )
 
-            if in_recovery and usable_hydronic:
-                h_emitter = usable_hydronic[0]
+            if in_recovery and usable_fossil:
+                f_emitter = usable_fossil[0]
                 if resolved_emitters is not None:
                     resolved_emitters[s.id] = [
                         e_id
                         for e_id in resolved_emitters.get(s.id, [])
                         if not any(isinstance(e, MiniSplitHead) and e.id == e_id for e in s.emitters)
                     ]
-                    if h_emitter.id not in resolved_emitters[s.id]:
-                        resolved_emitters[s.id].append(h_emitter.id)
-                resolved_boiler_zones.add((h_emitter.producer_id, h_emitter.zone_id))
+                    if f_emitter.id not in resolved_emitters[s.id]:
+                        resolved_emitters[s.id].append(f_emitter.id)
+                if isinstance(f_emitter, HydronicEmitter):
+                    resolved_boiler_zones.add((f_emitter.producer_id, f_emitter.zone_id))
                 resolved_modes[s.id] = HvacMode.HEAT
+                backup_label = "hydronic boiler" if isinstance(f_emitter, HydronicEmitter) else "furnace"
                 explanations.append(
                     f"ODU Mode Conflict on '{odu_id}': Space '{s.name}' in setback recovery "
                     f"(deficit {deficit:.1f}°F >= {threshold_f:.1f}°F) "
-                    "diverted heating to hydronic boiler to allow cooling on other space(s)."
+                    f"diverted heating to {backup_label} to allow cooling on other space(s)."
                 )
             elif has_other_active_emitter:
                 if resolved_emitters is not None and head.id in resolved_emitters.get(s.id, []):
@@ -305,13 +338,17 @@ class ArbitratorEngine:
             if primary_calling:
                 continue
 
-            approved_zones.discard(zone_key)
             primary_maintaining = any(
                 p.id in space_conditions
                 and space_conditions[p.id].verified_maintains_heat(self.config.deadband_maintenance_buffer_f)
                 and (candidate_emitters is None or space_calls_zone(p))
                 for p in primaries
             )
+            any_sec_calling = any(
+                sec.id in space_conditions and space_conditions[sec.id].verified_demands_heat() for sec in secondaries
+            )
+            if not (primary_maintaining and not any_sec_calling):
+                approved_zones.discard(zone_key)
             primary_name = primaries[0].name if primaries else "Primary space"
             for secondary in secondaries:
                 if not space_calls_zone(secondary):

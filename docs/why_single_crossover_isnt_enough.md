@@ -46,7 +46,7 @@ A mini-split's real COP is not just a function of outdoor temperature; it is a f
 In a multi-split house where several rooms share one or two outdoor units, **one room's heat pump cost depends on which other rooms are running on the same condenser**. Adding a second calling room can rescue a lightly loaded ODU from short-cycling (lowering everyone's electric cost), or push an already-busy ODU into full-load derating (raising everyone's electric cost).
 
 ### Hydronic Emitters, Boiler Reset Curves, and Firing Duration
-A "95% AFUE condensing boiler" does not deliver 95% efficiency across all plumbing or all minutes of a burn. Condensing boilers only reclaim latent heat from flue gas when the water **returning** from the building is cool enough (roughly below 130°F). Above that dew point, the same boiler behaves like an ~86.5% dry non-condensing unit.
+A "95% AFUE condensing boiler" does not deliver 95% efficiency across all plumbing or all minutes of a burn. Condensing boilers only reclaim latent heat from flue gas when the water **returning** from the building is cool enough (roughly below 130°F)—see the [Appendix](#appendix-return-water-temperature-vs-flue-temperature-in-condensing-boilers) for why return water temperature, rather than raw flue-sensor temperature, governs useful condensing efficiency. Above that dew point, the same boiler behaves like an ~86.5% dry non-condensing unit.
 
 That single physical constraint creates huge divergence across emitter types and control strategies:
 
@@ -153,3 +153,42 @@ For actual dispatch and cost accounting, however, `DualFuelCoordinator` does not
 2. **Authoritative counterfactual baselines:** Alongside the chosen dispatch plan, `Diagnostics` emits per-space `space_optimal_costs_per_mmbtu`, `space_fossil_baseline_costs_per_mmbtu`, and `space_hp_baseline_costs_per_mmbtu` computed on the exact same coupled physics—so downstream integrations like `hvac-fusion` can show accurate savings without re-implementing a simplified solver.
 
 To explore all 1,082 verified scenarios at a glance, see [`dispatch_matrix_visualization.pdf`](dispatch_matrix_visualization.pdf).
+
+---
+
+## Appendix: Return Water Temperature vs. Flue Temperature in Condensing Boilers
+
+A natural physics question comes up when modeling modulating-condensing (mod-con) boilers: *isn't it the **flue-gas temperature**—not the return water temperature—that actually determines whether water vapor condenses and how much efficiency you get?*
+
+The short answer is that **flue-gas temperature (plus excess air) is the direct measure of stack loss, while boiler-inlet return water temperature is the boundary condition that governs it.**
+
+### 1. Why Return Water Sets the Floor Inside the Heat Exchanger
+Thermal efficiency is an energy balance on the exhaust leaving the vent: $1 - (\text{sensible flue loss} + \text{uncondensed latent loss} + \text{jacket loss})$. Water vapor in combustion products begins condensing when it contacts a surface below the flue-gas dew point (~130–135°F for natural gas at typical excess air; ~120–125°F for propane).
+
+Modern mod-con boilers use counter-flow heat exchangers where the coldest exiting flue gas meets the coldest entering water—the **boiler-inlet return water** (after any primary-secondary decoupler bypass mixing). Because water-side heat transfer dominates gas-side heat transfer ($h_{\text{water}} \gg h_{\text{gas}}$), the tube wall near the cold end sits only a few degrees above $T_{\text{return}}$, and exiting flue gas leaving the water-cooled tubes obeys:
+
+$$T_{\text{flue,HX}} = T_{\text{return}} + \Delta T_{\text{approach}}$$
+
+By the second law of thermodynamics, water-side heat transfer cannot cool flue gas below $T_{\text{return}}$. Low firing rates shrink $\Delta T_{\text{approach}}$ (yielding a ~1–3% efficiency edge at fixed $T_{\text{return}}$ compared to high fire), but you cannot recover condensing latent heat *into the heating water* unless $T_{\text{return}}$ itself drops below the dew point.
+
+### 2. The Low-Fire Paradox ($T_{\text{flue}} < T_{\text{return}}$) and the Heat-Capacity Math
+On real sealed-combustion or concentric-vent mod-con boilers, an onboard flue thermistor can occasionally read **10–20°F *below* the return water temperature** during low-fire operation—for example, showing a ~133°F flue temperature while actively firing into 150°F return water.
+
+That reading does **not** mean the heat exchanger is condensing into 150°F water. Instead, because the flue sensor sits downstream of the water-cooled tubes (typically in a plastic collector or exhaust collar exposed to cold outdoor intake air inside a sealed cabinet plenum, and sometimes near residual condensate), a tiny amount of downstream heat loss—or evaporative cooling toward wet-bulb—can pull a slow low-fire flue stream right down to the ~130–135°F dew point.
+
+Comparing the **thermal capacity rates** ($\dot{m}c_p$) of the three streams at a representative **30,000 BTU/h** low-fire natural-gas burn shows both why the flue probe drops so easily and why any resulting flue-to-intake-air heat exchange barely moves overall efficiency:
+
+| Stream at 30,000 BTU/h Low Fire | Typical Flow Rate | Heat-Capacity Rate ($\dot{m}c_p$) | Relative Sink Capacity |
+| :--- | :---: | :---: | :---: |
+| **Incoming combustion air** | ~26 lb/hr | **~6.2 BTU/(hr·°F)** | 1× |
+| **Exiting flue gas** | ~27.5 lb/hr | **~7.2 BTU/(hr·°F)** | ~1.2× |
+| **Primary hydronic water loop** | ~12–16 GPM | **~6,000–8,000 BTU/(hr·°F)** | **~1,000×** |
+
+Three practical consequences follow immediately from that table:
+
+1. **Cooling the flue stream downstream takes almost no energy.** Dropping 27.5 lb/hr of flue gas by 17°F (from 150°F down to 133°F) requires losing only **$7.2 \times 17 \approx 122\text{ BTU/hr}$ (~36 W)**—trivial for cold winter intake air washing over an internal flue duct inside a sealed cabinet.
+2. **Flue-to-intake-air recuperation is real, but thermally capped.** Even if 100% of that ~122 BTU/hr preheats incoming combustion air (raising it ~20°F and returning the energy to the burner, just like a concentric vent), it recovers only **$122 / 30{,}000 \approx 0.4\%$** of burner input. Even an idealized +70°F intake-air preheat (e.g., warming 30°F outdoor air to 100°F) is physically capped at **$6.2 \times 70 \approx 430\text{ BTU/hr}$ (~1.4% of input)**.
+3. **Only cool return water has the thermal sink for true condensing efficiency.** Going from dry operation (~86.5%) to deep condensing (~96.5%) at 30,000 BTU/h input requires absorbing **~3,000 BTU/hr (~10% of input)** of latent heat. Combustion air would have to be heated by nearly **500°F** to carry that much energy—impossible against a ~130°F exhaust stream. Only the hydronic loop, with roughly **1,000× the heat-capacity rate**, can absorb the latent-heat jump.
+
+### 3. Modeling Takeaway
+Because raw flue sensors can produce false positives below $T_{\text{return}}$ during low-fire cabinet cooling or post-purge—while water-side heat transfer controls ~90%+ of the condensing efficiency swing—modeling boiler efficiency as a function of **blended boiler-inlet return water temperature** (explicitly capturing emitter output, reset curves, and primary-secondary decoupler bypass dilution) is both physically faithful and far more reliable than keying off an uncalibrated flue-probe reading.
